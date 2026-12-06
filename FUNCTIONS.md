@@ -1,13 +1,13 @@
 # Function guide
 
 - Return to the [README](README.md).
-- Source files from the repository root; this is a collection of R functions, not an installed R package.
+- Source `InfinityFlow_Inhouse_Pipeline.R` from the repository root; this is a collection of R functions, not an installed R package.
 - Setup and the complete workflow: [example script](scripts/example_workflow.R).
 - Required packages: `readxl`, `stringr`, `flowCore`, `dplyr`, `tidyr`, `tibble`, `purrr`, `ggplot2` (>= 3.4.0), `scales`.
 - No functions save results automatically; save returned objects explicitly when needed.
 
 ```r
-for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+source("InfinityFlow_Inhouse_Pipeline.R")
 ```
 
 ## Workflow inventory
@@ -24,7 +24,7 @@ for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source
 ## get-well-annotation
 
 - **Function:** `get_well_annotation()`
-- **Source:** [R/01_get_well_annotation.R](R/01_get_well_annotation.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Requires readxl and stringr. Each plate must contain exactly the expected wells. Blank and isotype wells are classified from Marker text. Antibodies match isotypes by exact Isotype text across all selected plates; ambiguous matches are left unmatched. Isotypes reference themselves. Duplicate markers are retained. Reads only; no files are written.
 - **Inputs:**
   - `layout_file`: Character scalar. Path to an existing Excel workbook.
@@ -43,7 +43,7 @@ attr(Well_annotation, "Annotation_summary")
 ## get-fcs-metadata
 
 - **Function:** `get_fcs_metadata()`
-- **Source:** [R/02_get_fcs_metadata.R](R/02_get_fcs_metadata.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Requires stringr. Expected filename: export_Plate_RowIndex_ColIndex_WellIndex_Sample.fcs. Names are standardized in memory; files are never renamed. Use matching plate IDs in the workbook and filenames. This discovers files without reading FCS events. IDs may change if the discovered file set changes.
 - **Inputs:**
   - `folder_dir`: Character scalar. Existing root directory containing exported FCS files.
@@ -63,7 +63,7 @@ attr(FCS_metadata, "Excluded_files")
 ## get-fcs-data
 
 - **Function:** `get_fcs_data()`
-- **Source:** [R/03_get_fcs_data.R](R/03_get_fcs_data.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Requires flowCore. Imports with transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE and min.limit = NULL. Warnings are recorded; failed reads also trigger a summary warning. No compensation or downstream transformations are applied here. Reads only; no files are written.
 - **Inputs:**
   - `FCS_metadata`: Nonempty data.frame with unique, nonmissing FileID values and unique Filepath values identifying FCS inputs.
@@ -82,7 +82,7 @@ attr(FCS_data, "Read_log")
 
 - For reruns with different channels, start from freshly discovered metadata to avoid retaining obsolete `Median_*` columns.
 - **Function:** `get_fcs_qc()`
-- **Source:** [R/04_get_fcs_qc.R](R/04_get_fcs_qc.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Requires flowCore. Later status rules override earlier ones: nonfinite measurements, channel mismatch, duplicated channels, empty, then read failed. Negative values, constant channels and channel-order differences are reported but do not alone fail QC. Medians use finite values; missing channels, failed/empty files and duplicated-channel files have NA medians. No channels are reordered and no events are changed. No files are written.
 - **Inputs:**
   - `FCS_metadata`: Nonempty data.frame with unique FileID values present in FCS_data and its Read_log attribute.
@@ -100,7 +100,7 @@ attr(FCS_metadata, "Median_expression")
 ## annotate-fcs-metadata
 
 - **Function:** `annotate_fcs_metadata()`
-- **Source:** [R/05_annotate_fcs_metadata.R](R/05_annotate_fcs_metadata.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Matches by WellID without expanding file rows. Annotation columns are added or replaced, so the function may be rerun. Unmatched annotation values are NA. Expected well reports describe the full input before optional file exclusion. No files are read or written.
 - **Inputs:**
   - `FCS_metadata`: Data.frame with WellID and unique, nonmissing FileID columns. Multiple files may share a WellID.
@@ -120,7 +120,7 @@ attr(FCS_metadata, "Missing_antibodies")
 ## qc-cell-number
 
 - **Function:** `qc_cell_number()`
-- **Source:** [R/06_qc_cell_number.R](R/06_qc_cell_number.R)
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R)
 - **Purpose and behavior:** Requires dplyr, tidyr, tibble, purrr, ggplot2 and scales; source theme_cell() first. Only annotated files in expected groups with Success read status, accepted technical QC and positive finite events contribute usable counts. Multiple exports per well/group are summed with a warning: confirm populations do not overlap. A well passes only if every expected group passes. Missing combinations have zero counts. No metadata rows or events are deleted and no files are written.
 - **Inputs:**
   - `FCS_metadata`: Nonempty data.frame containing unique nonmissing FileID, WellID, numeric nonnegative integer N_Events (missing/nonfinite allowed but unusable), Read_status, QC_status and all group_cols.
@@ -160,7 +160,7 @@ print(Cell_QC$plots$Cell_counts)
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
-- **Source:** [R/00_theme_cell.R](R/00_theme_cell.R).
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
 - **Input:** `base_size` — positive finite text size in points, default 14.
 - **Output:**
   - a ggplot2 theme.
@@ -174,7 +174,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 
 ## Saved palettes
 
-- **Source:** [palettes/cell_qc_palettes.R](palettes/cell_qc_palettes.R).
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R); palettes load with the functions.
 - `well_type`: Antibody = `#8C96C6`; Isotype = `#69A9A4`.
 - `qc_status`: Failed = `#D87A91`; Passed = `#69A9A4`.
 - `accents`: threshold = `#B74758`; axis_text = `#333333`.
@@ -183,7 +183,8 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.
 
 ```r
-source("palettes/cell_qc_palettes.R")
+source("InfinityFlow_Inhouse_Pipeline.R")
+cell_qc_palettes$well_type
 # Add to a plot mapping colour to the Antibody/Isotype well type:
 # p + ggplot2::scale_colour_manual(values = cell_qc_palettes$well_type)
 # Add to a plot mapping colour to Failed/Passed:

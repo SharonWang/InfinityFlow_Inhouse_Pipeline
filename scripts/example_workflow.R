@@ -2,8 +2,7 @@
 # CRAN: install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
 #                         "purrr", "ggplot2", "scales"))
 # Bioconductor: install.packages("BiocManager"); BiocManager::install("flowCore")
-for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
-source("palettes/cell_qc_palettes.R")
+source("InfinityFlow_Inhouse_Pipeline.R")
 
 # 1. Manufacturer layout: four columns and the complete expected plate grid.
 Well_annotation <- get_well_annotation("data/LEGENDScreen.xlsx")

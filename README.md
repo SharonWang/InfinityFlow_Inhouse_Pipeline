@@ -12,7 +12,7 @@
 
 - Clone this repository.
 - Open R in the repository directory.
-- Install the required packages, then source the R files:
+- Install the required packages, then source the single R file:
 
 ```r
 install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
@@ -20,25 +20,46 @@ install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
 # flowCore is distributed through Bioconductor:
 if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
 BiocManager::install("flowCore")
-for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+source("InfinityFlow_Inhouse_Pipeline.R")
 ```
+
+- You can copy this one R file into another study and source it using its full path; no other repository files are needed at runtime.
+- Sourcing defines the functions and `cell_qc_palettes`; it does not read study data or run analyses.
 
 - Use ggplot2 >= 3.4.0 for `linewidth` support.
 - This repository is a sourced function collection; it does not require package installation.
 - Follow the [example workflow](scripts/example_workflow.R), replacing its input paths and study labels.
 
-## Workflow
+## Function summary
 
-1. `get_well_annotation(layout_file)` — read the manufacturer Excel layout and match isotypes.
-2. `get_fcs_metadata(folder_dir)` — discover exports and assign well and study labels.
-3. `get_fcs_data(FCS_metadata)` — import raw flowFrames once and retain read logs.
-4. `get_fcs_qc(FCS_metadata, FCS_data)` — add technical QC and channel medians.
-5. `annotate_fcs_metadata(FCS_metadata, Well_annotation)` — join antibody annotations and report missing wells.
-6. `qc_cell_number(FCS_metadata, Well_annotation, expected_groups = ...)` — summarize counts, retention, missing groups and QC plots.
+- `get_well_annotation(layout_file)` — returns a well annotation table with marker, clone, isotype matches, and layout reports.
+- `get_fcs_metadata(folder_dir)` — returns a file metadata table with well coordinates, study labels, paths, and excluded-file reports.
+- `get_fcs_data(FCS_metadata)` — returns a FileID-named list of raw flowFrames with read logs; failed reads retain NULL entries.
+- `get_fcs_qc(FCS_metadata, FCS_data)` — returns metadata with technical QC, channel medians, and failed-QC reports.
+- `annotate_fcs_metadata(FCS_metadata, Well_annotation)` — returns metadata joined to antibody annotations, with unmatched-file and missing-well reports.
+- `qc_cell_number(FCS_metadata, Well_annotation, expected_groups = ...)` — returns a list of cell-count tables, retention summaries, QC reports, plots, and settings.
+- `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
-- Add `theme_cell(base_size = 14)` to a ggplot for the supplied plotting style.
+## Quick usage
+
+```r
+source("InfinityFlow_Inhouse_Pipeline.R")
+
+# Replace paths and biological group labels with your study inputs.
+Well_annotation <- get_well_annotation("data/LEGENDScreen.xlsx")
+FCS_metadata <- get_fcs_metadata("data/fcs",
+    tissue_patterns = c(Lung = "Lung", Spleen = "Spleen"))
+FCS_data <- get_fcs_data(FCS_metadata)
+FCS_metadata <- get_fcs_qc(FCS_metadata, FCS_data)
+FCS_metadata <- annotate_fcs_metadata(FCS_metadata, Well_annotation)
+Cell_QC <- qc_cell_number(FCS_metadata, Well_annotation,
+    expected_groups = c("Lung", "Spleen"))
+Cell_QC$Group_summary
+print(Cell_QC$plots$Cell_counts)
+```
+
 - [Individual function calls and output details](FUNCTIONS.md).
-- [Reusable named colors](palettes/cell_qc_palettes.R): well types, pass/fail status, and plot accents.
+- [Reusable named colors](InfinityFlow_Inhouse_Pipeline.R): well types, pass/fail status, and plot accents.
 - Supply expected groups explicitly to detect groups absent from all files.
 - Export names must follow `export_Plate_RowIndex_ColIndex_WellIndex_Sample.fcs`; plate IDs must match the layout.
 - Multiple exports per well/group are summed; confirm that exported populations do not overlap.
@@ -47,10 +68,9 @@ for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- Source folders:
-  - `R/`: reusable functions grouped by workflow step.
-  - `scripts/`: short examples that call the reusable functions.
-  - `palettes/`: reusable named palettes and their descriptions.
+- `InfinityFlow_Inhouse_Pipeline.R`: all seven documented functions and saved palettes, organized into sections.
+- `scripts/`: example workflow calling the functions.
+- `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.
 
 ## Verification

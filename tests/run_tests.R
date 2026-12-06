@@ -1,6 +1,7 @@
 # Run from the repository root: Rscript --vanilla tests/run_tests.R
 # Set TMP/TEMP to a writable D: folder before starting R on Windows.
-for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+source("InfinityFlow_Inhouse_Pipeline.R")
+stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
 dir.create(work)
@@ -86,12 +87,29 @@ run_tests <- function() {
     stopifnot(multi$Well_counts$N_Events_total[1] == 80,
         multi$Well_counts$Cell_QC_pass[1], nrow(multi$Multiple_exports) == 1L,
         is.null(multi$plots$Pairwise_counts))
-    # Verify all documented inputs have a matching formal parameter.
-    for (f in list.files("R", pattern = "\\.R$", full.names = TRUE)) {
-        lines <- readLines(f)
-        params <- sub("^#' @param ([^ ]+).*", "\\1", grep("^#' @param ", lines, value = TRUE))
-        name <- sub(" <- function.*", "", grep("^[a-z_]+ <- function", lines, value = TRUE))
-        if (length(name)) stopifnot(setequal(params, names(formals(get(name)))))
+    # The single file must work when copied away from the repository.
+    standalone <- file.path(work, "pipeline.R")
+    file.copy("InfinityFlow_Inhouse_Pipeline.R", standalone)
+    env <- new.env()
+    local({
+        original <- getwd()
+        on.exit(setwd(original))
+        setwd(work)
+        sys.source("pipeline.R", envir = env)
+    })
+    stopifnot(all(vapply(c("theme_cell", "get_well_annotation", "get_fcs_metadata",
+        "get_fcs_data", "get_fcs_qc", "annotate_fcs_metadata", "qc_cell_number"),
+        function(name) is.function(env[[name]]), logical(1))),
+        is.list(env$cell_qc_palettes))
+    # Check each function's own Roxygen block against its formal parameters.
+    lines <- readLines("InfinityFlow_Inhouse_Pipeline.R")
+    for (i in grep("^[a-z_]+ <- function", lines)) {
+        name <- sub(" <- function.*", "", lines[i])
+        start <- i - 1L
+        while (start > 1L && startsWith(lines[start - 1L], "#'")) start <- start - 1L
+        doc <- lines[start:(i - 1L)]
+        params <- sub("^#' @param ([^ ]+).*", "\\1", grep("^#' @param ", doc, value = TRUE))
+        stopifnot(setequal(params, names(formals(get(name)))))
     }
     cat("PASS: Excel layout/isotypes/duplicates, metadata, FCS import/QC, annotation, missing groups, summed exports, plots, and Roxygen parameters\n")
 }

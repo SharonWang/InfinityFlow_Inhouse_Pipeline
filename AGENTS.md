@@ -12,9 +12,9 @@
 ## Reusable R code
 
 - Convert user-supplied scripts into reusable functions.
-- Group function files logically by workflow step under `R/` as functions are added.
+- Keep all reusable functions in the single root-level `InfinityFlow_Inhouse_Pipeline.R`, organized into logical workflow sections. Do not maintain duplicate function definitions in separate R files.
 - Keep example driver scripts separate from function definitions.
-- Preserve supplied palettes in reusable named files under `palettes/`.
+- Preserve supplied palettes as named objects in the same single R file so one source() call loads everything.
 - Revisit organization whenever function scripts are updated.
 
 ## Documentation
