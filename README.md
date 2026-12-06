@@ -92,6 +92,7 @@ Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected,
     Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation,
     output_dir = "results/merged_fcs", exploratory_channel = "PE-A")
 Merged_FCS$Merge_summary
+# Original channel descriptions are preserved; exploratory description = Legend.
 # Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
 
 # 8. Assign channels without interactive prompts; replace these channel names.
@@ -113,6 +114,7 @@ backbone_specification
 - QC6 fluorescence flags are descriptive; they do not filter selection. No FCS merging or InfinityFlow analysis is performed.
 - Supply expected groups explicitly to detect groups absent from all files.
 - Export names must follow `export_Plate_RowIndex_ColIndex_WellIndex_Sample.fcs`; plate IDs must match the layout.
+- Merged FCS channel descriptions come from the first selected file; the exploratory description is `Legend` and `EventKey` has no description.
 - Multiple exports per well/group are summed; confirm that exported populations do not overlap.
 
 ## Organization

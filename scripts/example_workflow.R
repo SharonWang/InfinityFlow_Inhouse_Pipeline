@@ -73,6 +73,7 @@ Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected,
     Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation,
     output_dir = "results/merged_fcs", exploratory_channel = "PE-A")
 Merged_FCS$Merge_summary
+# Channel descriptions come from the first selected flowFrame; exploratory = Legend, EventKey = NA.
 # Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
 
 # 8. Assign channels without interactive prompts; replace these channel names.

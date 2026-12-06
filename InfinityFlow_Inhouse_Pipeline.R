@@ -12136,13 +12136,15 @@ p_final_plate_selection <- ggplot2::ggplot(
 
 #' Merge selected FCS exports and preserve cell provenance
 #'
-#' @description Requires flowCore, dplyr and tibble. Concatenates events by physical well,
+#' @description Requires flowCore, Biobase, dplyr and tibble. Concatenates events by physical well,
 #'   aligns channels by name and writes one new numeric FCS file per Infinity_annotation row.
 #'   Orders output wells by annotation row order and source exports within each well by Group
 #'   then FileID. Adds EventKey values 1 through total events, globally unique within this
 #'   invocation; rejects totals above 2^24 for exact float32 storage. Input events must be
-#'   finite. New FCS headers are constructed and channel descriptions are set to channel names;
-#'   acquisition-specific headers are not copied. No compensation or transformation is applied.
+#'   finite. New FCS headers preserve channel descriptions from the first selected flowFrame
+#'   in metadata order, matched by channel name. The exploratory description is Legend and
+#'   EventKey has no description (NA). Other acquisition-specific headers are not copied.
+#'   No compensation or transformation is applied.
 #'   Cell metadata is returned in memory, not saved automatically. Input flowFrames are
 #'   unchanged.
 #' @param FCS_data_selected FileID-named list of flowCore flowFrames subset from FCS_data. Names
@@ -12229,6 +12231,7 @@ merge_fcs_for_infinityflow <- function(
     # --------------------------------------------------------
     # 1. Validate inputs
     # --------------------------------------------------------
+    if (!requireNamespace("Biobase", quietly = TRUE)) stop("The Biobase package is required.")
     if (!requireNamespace("flowCore", quietly = TRUE)) {
         stop("The flowCore package is required.")
     }
@@ -12507,18 +12510,38 @@ merge_fcs_for_infinityflow <- function(
                     merged_mat[, "EventKey"]
             )
         )
-        # ----------------------------------------------------
-        # 7.4. Create a new flowFrame
-        #
-        # Retain acquisition-channel names.
-        # Use consistent channel descriptions across wells.
-        # Do not copy acquisition-specific FCS headers.
-        # ----------------------------------------------------
+        # ------------------------------------------------------------
+        # 7.4. Create flowFrame and preserve antibody descriptions
+        # ------------------------------------------------------------
+
         merged_ff <- flowCore::flowFrame(
             exprs = merged_mat
         )
-        merged_ff@parameters$desc <-
-            colnames(merged_mat)
+
+        # Retrieve original channel descriptions
+
+        original_parameters <- Biobase::pData(
+            flowCore::parameters(reference_ff)
+        )
+
+        channel_descriptions <- setNames(
+            as.character(original_parameters$desc),
+            as.character(original_parameters$name)
+        )
+
+        # Assign a common exploratory channel description
+
+        channel_descriptions[exploratory_channel] <- "Legend"
+
+        # EventKey is a newly generated identifier
+
+        channel_descriptions["EventKey"] <- NA_character_
+
+        # Preserve descriptions in the merged FCS
+
+        merged_ff@parameters$desc <- unname(
+            channel_descriptions[colnames(merged_mat)]
+        )
         # ----------------------------------------------------
         # 7.5. Export merged FCS
         # ----------------------------------------------------
@@ -12743,7 +12766,6 @@ merge_fcs_for_infinityflow <- function(
         Overall_summary = Overall_summary
     ))
 }
-
 
 # ============================================================
 # Create a non-interactive InfinityFlow backbone specification

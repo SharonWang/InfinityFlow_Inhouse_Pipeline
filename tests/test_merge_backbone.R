@@ -6,6 +6,8 @@ test_merge_backbone <- function(selection, frames) {
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
     selected_metadata <- selection$FCS_metadata_selected
     selected_frames <- frames[selected_metadata$FileID]
+    # Acquisition descriptions differ from detector names and must survive export.
+    selected_frames[[1]]@parameters$desc <- c("Original exploratory stain", "CD3", "CD19")
     # Input order can differ: merging aligns acquisition channels by their names.
     last <- length(selected_frames)
     mat <- flowCore::exprs(selected_frames[[last]])
@@ -19,8 +21,14 @@ test_merge_backbone <- function(selection, frames) {
         setequal(list.files(output), rownames(selection$Infinity_annotation)),
         all(merged$Channels == c("PE-A", "FITC-A", "APC-A", "EventKey")))
     for (filename in rownames(selection$Infinity_annotation)) {
-        exported <- flowCore::exprs(flowCore::read.FCS(file.path(output, filename),
-            transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE, min.limit = NULL))
+        exported_ff <- flowCore::read.FCS(file.path(output, filename),
+            transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE, min.limit = NULL)
+        exported <- flowCore::exprs(exported_ff)
+        parameter_data <- Biobase::pData(flowCore::parameters(exported_ff))
+        stopifnot(identical(as.character(parameter_data$desc[
+            match(c("PE-A", "FITC-A", "APC-A"), parameter_data$name)]),
+            c("Legend", "CD3", "CD19")),
+            is.na(parameter_data$desc[parameter_data$name == "EventKey"]))
         cells <- merged$Cell_metadata[merged$Cell_metadata$Merged_filename == filename, ]
         stopifnot(identical(as.numeric(exported[, "EventKey"]), as.numeric(cells$EventKey)),
             identical(as.numeric(cells$Merged_event), as.numeric(seq_len(nrow(exported)))))
@@ -35,7 +43,9 @@ test_merge_backbone <- function(selection, frames) {
     stopifnot(identical(names(spec), c("name", "desc", "type")),
         sum(spec$type == "backbone") == 2L, sum(spec$type == "exploratory") == 1L,
         spec$type[spec$name == "EventKey"] == "discard",
-        all(as.character(spec$desc) == spec$name),
+        identical(spec$desc[match(c("PE-A", "FITC-A", "APC-A"), spec$name)],
+            c("Legend", "CD3", "CD19")),
+        is.na(spec$desc[spec$name == "EventKey"]),
         inherits(try(get_backbone_specification(output, "Missing", verbose = FALSE), silent = TRUE), "try-error"),
         inherits(try(get_backbone_specification(output, "EventKey", verbose = FALSE), silent = TRUE), "try-error"),
         inherits(try(get_backbone_specification(output, "PE-A", verbose = FALSE), silent = TRUE), "try-error"),
