@@ -44,7 +44,7 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)` — QC5: returns plate maps, spatial QC tables and preliminary eligibility.
 - `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, biological target names, original-to-final mappings, required controls, InfinityFlow annotations and a merge manifest.
 - `merge_fcs_for_infinityflow(...)` — writes selected per-well merged FCS files with global EventKey and returns cell-level provenance and export validation reports.
-- `get_backbone_specification(fcs_dir, backbone_channels)` — returns non-interactive backbone/exploratory/discard channel assignments for notebook or HPC use.
+- `get_backbone_specification(fcs_dir)` — retrieves channel names and marker descriptions; leaves `type` as `NA` for manual annotation.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -95,11 +95,16 @@ Merged_FCS$Merge_summary
 # Original channel descriptions are preserved; exploratory description = Legend.
 # Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
 
-# 8. Assign channels without interactive prompts; replace these channel names.
-backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir,
-    backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
-# EventKey is always discard; it must never be an input feature.
-backbone_specification
+# 8. Retrieve channel annotation, then assign roles manually.
+# Retrieve names/descriptions without assigning channel roles.
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir)
+backbone_specification  # Every type starts as NA, including EventKey.
+
+# Example manual annotation; replace these acquisition-channel names for your panel.
+backbone_specification$type <- "discard"
+backbone_specification$type[backbone_specification$name %in% c("FITC-A", "APC-A")] <- "backbone"
+backbone_specification$type[backbone_specification$name == "PE-A"] <- "exploratory"
+# EventKey remains discard in this example; never use it as an input feature.
 ```
 
 - [Individual function calls and output details](FUNCTIONS.md).

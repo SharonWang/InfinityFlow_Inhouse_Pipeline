@@ -39,17 +39,25 @@ test_merge_backbone <- function(selection, frames) {
                 unname(expected), tolerance = 1e-6)))
         }
     }
-    spec <- get_backbone_specification(output, c("FITC-A", "APC-A"), verbose = FALSE)
+    spec <- get_backbone_specification(output, verbose = FALSE)
     stopifnot(identical(names(spec), c("name", "desc", "type")),
-        sum(spec$type == "backbone") == 2L, sum(spec$type == "exploratory") == 1L,
-        spec$type[spec$name == "EventKey"] == "discard",
+        is.character(spec$type), all(is.na(spec$type)),
         identical(spec$desc[match(c("PE-A", "FITC-A", "APC-A"), spec$name)],
             c("Legend", "CD3", "CD19")),
         is.na(spec$desc[spec$name == "EventKey"]),
-        inherits(try(get_backbone_specification(output, "Missing", verbose = FALSE), silent = TRUE), "try-error"),
-        inherits(try(get_backbone_specification(output, "EventKey", verbose = FALSE), silent = TRUE), "try-error"),
-        inherits(try(get_backbone_specification(output, "PE-A", verbose = FALSE), silent = TRUE), "try-error"),
-        inherits(try(get_backbone_specification(work, "FITC-A", verbose = FALSE), silent = TRUE), "try-error"))
+        inherits(try(get_backbone_specification(work, verbose = FALSE), silent = TRUE), "try-error"))
+    # Uppercase extensions are discovered; blank descriptions become missing values.
+    header_dir <- file.path(work, "headers")
+    dir.create(header_dir)
+    header_frame <- selected_frames[[1]]
+    header_frame@parameters$desc <- c("   ", "CD3", NA_character_)
+    header_path <- file.path(header_dir, "reference.FCS")
+    flowCore::write.FCS(header_frame, header_path)
+    header_hash <- tools::md5sum(header_path)
+    retrieved <- get_backbone_specification(header_dir, verbose = FALSE)
+    stopifnot(identical(retrieved$name, c("PE-A", "FITC-A", "APC-A")),
+        is.na(retrieved$desc[1]), retrieved$desc[2] == "CD3", is.na(retrieved$desc[3]),
+        all(is.na(retrieved$type)), identical(header_hash, tools::md5sum(header_path)))
     before <- tools::md5sum(list.files(output, full.names = TRUE))
     stopifnot(inherits(try(merge_fcs_for_infinityflow(selected_frames, selected_metadata,
         selection$Infinity_annotation, output, verbose = FALSE), silent = TRUE), "try-error"),
@@ -78,5 +86,5 @@ test_merge_backbone <- function(selection, frames) {
     stopifnot(inherits(try(merge_fcs_for_infinityflow(corrupted, selected_metadata,
         selection$Infinity_annotation, file.path(work, "bad"), verbose = FALSE), silent = TRUE), "try-error"),
         !dir.exists(file.path(work, "bad")))
-    cat("PASS: selected FCS merging, EventKey/source provenance, export roundtrip, overwrite protection and backbone types\n")
+    cat("PASS: selected FCS merging, EventKey/source provenance, export roundtrip, overwrite protection and automatic channel annotation\n")
 }

@@ -24,7 +24,7 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - [qc_plate_layout()](#qc-plate-layout) — QC5: plate-layout quality control.
 - [qc_antibody_selection()](#qc-antibody-selection) — QC6: final antibody selection and merge preparation.
 - [merge_fcs_for_infinityflow()](#merge-fcs-for-infinityflow) — Merge selected FCS exports and preserve cell provenance.
-- [get_backbone_specification()](#get-backbone-specification) — Create a non-interactive InfinityFlow backbone specification.
+- [get_backbone_specification()](#get-backbone-specification) — Automatically retrieve channel names/descriptions for manual annotation.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -434,20 +434,28 @@ head(Merged_FCS$Cell_metadata)
 
 ## get-backbone-specification
 
-- **Function:** `get_backbone_specification()`
+- **Function:** `get_backbone_specification(fcs_dir, verbose = TRUE)`
 - **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
-- **Behavior:** Requires flowCore and Biobase. Reads one representative merged FCS using transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE and min.limit = NULL. Preserves parameter names/descriptions and acquisition order; assigns requested backbone/exploratory types and marks every other channel discard, including EventKey. Assumes channel consistency across files, as enforced by merge_fcs_for_infinityflow(); this helper does not scan all files. Reads only and writes no files. Suitable for notebook and HPC sessions.
+- **Behavior:** Requires flowCore and Biobase. Reads the first representative FCS without transformation, truncation or channel-name changes. Retrieves the parameter table; does not validate channel consistency across all files or assign channel roles. No files are written.
 - **Inputs:**
-  - `fcs_dir`: Character scalar. Directory containing merged .fcs files directly (not searched recursively). The first file returned by list.files() is read as the representative channel layout.
-  - `backbone_channels`: Character vector of acquisition-channel names to mark as backbone. Names must exist and be unique; cannot include exploratory_channel or EventKey.
-  - `exploratory_channel`: Character scalar; default "PE-A". Existing channel to mark as the sole exploratory channel; cannot be EventKey or a backbone channel.
-  - `verbose`: Logical scalar; default TRUE. Print the specification and channel-type counts; no interactive prompts are used.
-- **Outputs:**
-  - `return value`: A data.frame with character columns name (channel), desc (FCS parameter description, possibly NA) and type (backbone, exploratory or discard), in original channel order with reset row names. Exactly one exploratory channel is assigned.
+  - `fcs_dir`: directory containing FCS files directly; not searched recursively. Extension matching ignores case, so `.fcs` and `.FCS` are accepted. Errors if no files are found.
+  - `verbose`: logical scalar, default TRUE; prints the reference basename, number of channels and retrieved table.
+- **Output:** a data.frame in original parameter order with original row names:
+  - `name`: unique, nonmissing channel names as character values.
+  - `desc`: original descriptions as character values; empty or whitespace-only descriptions become NA.
+  - `type`: NA_character_ for every channel, including EventKey if present.
+- **Updated signature:** the former `backbone_channels` and `exploratory_channel` arguments have been removed. Assign channel roles manually after retrieval.
 
 ```r
-backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir, backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
-backbone_specification
+# Retrieve names/descriptions without assigning channel roles.
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir)
+backbone_specification  # Every type starts as NA, including EventKey.
+
+# Example manual annotation; replace these acquisition-channel names for your panel.
+backbone_specification$type <- "discard"
+backbone_specification$type[backbone_specification$name %in% c("FITC-A", "APC-A")] <- "backbone"
+backbone_specification$type[backbone_specification$name == "PE-A"] <- "exploratory"
+# EventKey remains discard in this example; never use it as an input feature.
 ```
 
 ## theme-cell

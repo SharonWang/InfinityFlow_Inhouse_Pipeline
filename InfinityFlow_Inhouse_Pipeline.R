@@ -12768,46 +12768,46 @@ merge_fcs_for_infinityflow <- function(
 }
 
 # ============================================================
-# Create a non-interactive InfinityFlow backbone specification
+# Retrieve InfinityFlow channels for manual annotation
 # ============================================================
 
-#' Create a non-interactive InfinityFlow backbone specification
+#' Automatically retrieve InfinityFlow channel annotation
 #'
-#' @description Requires flowCore and Biobase. Reads one representative merged FCS using
-#'   transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE and min.limit =
-#'   NULL. Preserves parameter names/descriptions and acquisition order; assigns requested
-#'   backbone/exploratory types and marks every other channel discard, including EventKey.
-#'   Assumes channel consistency across files, as enforced by merge_fcs_for_infinityflow(); this
-#'   helper does not scan all files. Reads only and writes no files. Suitable for notebook and
-#'   HPC sessions.
-#' @param fcs_dir Character scalar. Directory containing merged .fcs files directly (not
-#'   searched recursively). The first file returned by list.files() is read as the
-#'   representative channel layout.
-#' @param backbone_channels Character vector of acquisition-channel names to mark as backbone.
-#'   Names must exist and be unique; cannot include exploratory_channel or EventKey.
-#' @param exploratory_channel Character scalar; default "PE-A". Existing channel to mark as the
-#'   sole exploratory channel; cannot be EventKey or a backbone channel.
-#' @param verbose Logical scalar; default TRUE. Print the specification and channel-type counts;
-#'   no interactive prompts are used.
-#' @return A data.frame with character columns name (channel), desc (FCS parameter description,
-#'   possibly NA) and type (backbone, exploratory or discard), in original channel order with
-#'   reset row names. Exactly one exploratory channel is assigned.
+#' @description Requires flowCore and Biobase. Reads the first representative FCS
+#'   file without transforming, truncating or renaming acquisition channels. Returns
+#'   channel names and marker descriptions with every type left unassigned for manual
+#'   annotation. Empty or whitespace-only descriptions become NA; other descriptions
+#'   are preserved. The function does not scan all files or assign backbone,
+#'   exploratory or discard roles. Reads only; no files or global settings are changed.
+#' @param fcs_dir Character scalar. Directory containing FCS files directly; the
+#'   search is not recursive and the .fcs extension is matched ignoring case. The
+#'   first file returned by list.files() supplies the representative parameter table.
+#'   An error is raised when no FCS files are found.
+#' @param verbose Logical scalar; default TRUE. Print the reference basename,
+#'   number of channels and retrieved table. No interactive prompts are used.
+#' @return A data.frame with character columns name (unique, nonmissing acquisition
+#'   channel names), desc (original marker descriptions, with blank values converted
+#'   to NA) and type (NA_character_ for every channel, including EventKey when present).
+#'   Original parameter order and row names are retained. Manually assign the type
+#'   column before downstream use; EventKey is a provenance identifier and should
+#'   be marked discard, not used as an input feature.
 #' @examples
 #' \dontrun{
-#' backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir, backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
+#' backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir)
 #' backbone_specification
+#' # Example manual annotation; replace channel names for your panel.
+#' backbone_specification$type <- "discard"
+#' backbone_specification$type[backbone_specification$name %in% c("FITC-A", "APC-A")] <- "backbone"
+#' backbone_specification$type[backbone_specification$name == "PE-A"] <- "exploratory"
 #' }
-get_backbone_specification <- function(
-    fcs_dir,
-    backbone_channels,
-    exploratory_channel = "PE-A",
-    verbose = TRUE
-) {
+get_backbone_specification <- function(fcs_dir, verbose = TRUE) {
     if (!requireNamespace("flowCore", quietly = TRUE)) stop("The flowCore package is required.")
     if (!requireNamespace("Biobase", quietly = TRUE)) stop("The Biobase package is required.")
-    fcs_files <- list.files(fcs_dir, pattern = "\\.fcs$", full.names = TRUE)
+    fcs_files <- list.files(
+        fcs_dir, pattern = "\\.fcs$", full.names = TRUE, ignore.case = TRUE
+    )
     if (!length(fcs_files)) stop("No FCS files found in: ", fcs_dir)
-    # Read only the first representative merged file, without transformation.
+    # Read one representative file without modifying its acquisition values.
     ff <- flowCore::read.FCS(
         filename = fcs_files[1], transformation = FALSE,
         truncate_max_range = FALSE, alter.names = FALSE, min.limit = NULL
@@ -12817,30 +12817,19 @@ get_backbone_specification <- function(
     ]
     backbone_specification$name <- as.character(backbone_specification$name)
     backbone_specification$desc <- as.character(backbone_specification$desc)
-    missing_channels <- setdiff(c(backbone_channels, exploratory_channel), backbone_specification$name)
-    if (length(missing_channels)) stop("Missing channels: ", paste(missing_channels, collapse = ", "))
+    # Preserve real descriptions and normalize only blank descriptions.
+    backbone_specification$desc[
+        !is.na(backbone_specification$desc) & trimws(backbone_specification$desc) == ""
+    ] <- NA_character_
+    backbone_specification$type <- NA_character_
     stopifnot(
-        length(exploratory_channel) == 1L,
-        !anyDuplicated(backbone_channels),
-        !anyDuplicated(backbone_specification$name),
-        !exploratory_channel %in% backbone_channels,
-        !"EventKey" %in% backbone_channels,
-        exploratory_channel != "EventKey"
-    )
-    backbone_specification$type <- "discard"
-    backbone_specification$type[backbone_specification$name %in% backbone_channels] <- "backbone"
-    backbone_specification$type[backbone_specification$name == exploratory_channel] <- "exploratory"
-    rownames(backbone_specification) <- NULL
-    stopifnot(
-        sum(backbone_specification$type == "exploratory") == 1L,
-        sum(backbone_specification$type == "backbone") == length(backbone_channels)
+        !anyNA(backbone_specification$name),
+        !anyDuplicated(backbone_specification$name)
     )
     if (verbose) {
-        cat("InfinityFlow backbone specification\n")
-        cat("========================================\n")
-        print(backbone_specification, row.names = FALSE)
-        cat("\nChannel summary:\n")
-        print(table(backbone_specification$type))
+        cat("Reference FCS:", basename(fcs_files[1]), "\n")
+        cat("Number of channels:", nrow(backbone_specification), "\n\n")
+        print(backbone_specification)
     }
-    backbone_specification
+    return(backbone_specification)
 }

@@ -76,8 +76,13 @@ Merged_FCS$Merge_summary
 # Channel descriptions come from the first selected flowFrame; exploratory = Legend, EventKey = NA.
 # Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
 
-# 8. Assign channels without interactive prompts; replace these channel names.
-backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir,
-    backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
-# EventKey is always discard; it must never be an input feature.
-backbone_specification
+# 8. Retrieve channel annotation, then assign roles manually.
+# Retrieve names/descriptions without assigning channel roles.
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir)
+backbone_specification  # Every type starts as NA, including EventKey.
+
+# Example manual annotation; replace these acquisition-channel names for your panel.
+backbone_specification$type <- "discard"
+backbone_specification$type[backbone_specification$name %in% c("FITC-A", "APC-A")] <- "backbone"
+backbone_specification$type[backbone_specification$name == "PE-A"] <- "exploratory"
+# EventKey remains discard in this example; never use it as an input feature.
