@@ -25,6 +25,10 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - [qc_antibody_selection()](#qc-antibody-selection) — QC6: final antibody selection and merge preparation.
 - [merge_fcs_for_infinityflow()](#merge-fcs-for-infinityflow) — Merge selected FCS exports and preserve cell provenance.
 - [get_backbone_specification()](#get-backbone-specification) — Automatically retrieve channel names/descriptions for manual annotation.
+- **After running InfinityFlow:**
+  - [qc_cell_recovery()](#qc-cell-recovery) — Post-InfinityFlow QC1: cell recovery and identity.
+  - [qc_prediction_accuracy()](#qc-prediction-accuracy) — Post-InfinityFlow QC2: held-out prediction accuracy.
+  - [plot_prediction_targets()](#plot-prediction-targets) — Plot prediction accuracy for selected targets.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -458,6 +462,111 @@ backbone_specification$type[backbone_specification$name == "PE-A"] <- "explorato
 # EventKey remains discard in this example; never use it as an input feature.
 ```
 
+## qc-cell-recovery
+
+- **Function:** `qc_cell_recovery()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble, ggplot2 and scales. Aligns original cell metadata to input/prediction rows by the unmodified event identifier and rejects training/prediction overlap or mismatched event order. Reports original, parsed, training, testing and predicted counts by well/group. Checks a 50 percent per-well training convention (floor(N_Input / 2)) and warns on deviations; this is a diagnostic assumption, not a configurable split rule. Optional transformed and background-corrected matrices receive alignment checks only. Does not run, train or transform an InfinityFlow model. Reads no files, writes no files and does not modify inputs.
+- **Inputs:**
+  - `xp`: Nonempty numeric input matrix used by InfinityFlow, with one row per parsed cell and an untransformed unique finite event_col. Its row order defines pe, train_set and sampling_preds.
+  - `pe`: Character vector or factor of merged FCS filenames, one per xp row. Must equal Merged_filename after matching Cell_metadata by event identity.
+  - `train_set`: Vector with one binary value per xp row: 1 = training, 0 = testing. Prediction indices must select testing cells only.
+  - `sampling_preds`: Logical vector of length nrow(xp), or unique one-based integer indices into xp. The selected order must match Pred_raw rows exactly.
+  - `Cell_metadata`: Original merged cell metadata from merge_fcs_for_infinityflow(). Required columns: event_col, group_col, Merged_filename, WellID, Infinity_target, Infinity_isotype and Type. Event identities must be unique/nonmissing and group labels nonmissing.
+  - `Pred_raw`: Numeric prediction matrix with rows in sampling_preds order and an unchanged event_col. Row count and identity order must match the selected input cells.
+  - `Pred_bgc`: NULL (default), or optional background-corrected prediction matrix with the same number of prediction rows. If event_col is present, identity order is checked; if absent, only row count is checked and a warning is issued.
+  - `xp_scaled`: NULL (default), or transformed input matrix in exactly the same row order as xp. Its event_col must remain unchanged; this argument validates alignment, not transformation correctness.
+  - `group_col`: Character scalar; default "Tissue". Cell_metadata column defining biological groups. Output metadata receives a Group factor in expected_groups order.
+  - `event_col`: Character scalar; default "EventKey". Provenance column shared by metadata, input and predictions. Must retain original event identifiers through transformations.
+  - `tissue_label_channel`: Character scalar; default "CFSE". Optional channel in xp for descriptive input-versus-predicted group distributions. NULL disables this check; an unavailable channel produces a warning and skips it.
+  - `expected_groups`: NULL (default) uses group labels in Cell_metadata encounter order; otherwise a unique nonmissing character vector containing exactly the metadata groups, in desired display order.
+  - `min_test_cells`: Positive integer scalar; default 20. Minimum predicted held-out cells per original well/group for recovery support status Pass.
+  - `require_all_input`: Logical scalar; default TRUE. Require xp to contain exactly the original metadata event set. FALSE permits a subset, while retaining original-cell reports and unmatched/unparsed counts.
+  - `cofactor`: Positive finite numeric scalar; default 150. Used only for asinh(raw tissue-label expression / cofactor) in descriptive fluorescence plots.
+  - `colours`: NULL (default) generates a named scales hue palette; otherwise a named color vector covering all expected groups. Resolved colors are returned in Settings.
+  - `verbose`: Logical scalar; default TRUE. Print recovery, group composition and validation-support summaries.
+- **Outputs:**
+  - `Overall_summary`: One-row original/input/training/testing/predicted cell and well counts, recovery percentages, alignment flags and training-split diagnostics.
+  - `Group_summary`: Stage cell counts, fractions, composition changes and recovery percentages by biological group.
+  - `Group_type_summary`: Stage counts, per-well prediction support and recovery percentages by group and well type.
+  - `Well_summary`: Per-well totals, group support, all-group pass flag and expected/observed 50 percent training-split diagnostics.
+  - `Well_group_summary`: Per-original-well/group stage counts, unparsed/unpredicted test counts, percentages and QC_status/pass. Does not invent combinations absent from Cell_metadata.
+  - `Low_cell_groups`: Well/group rows failing recovery support, including zero input or prediction cells.
+  - `Failed_wells`: Wells without passing support in every expected group.
+  - `Training_split_failures`: Wells whose training count differs from floor(N_Input / 2).
+  - `Tissue_label_summary`: Optional group/stage cell counts, raw/asinh medians and asinh IQR; NULL when disabled or channel absent.
+  - `Input_metadata`: Cell_metadata reordered to xp, with Group, Training, Testing, Predicted and InfinityFlow_row.
+  - `Predicted_metadata`: Input_metadata in exact prediction-row order, plus Prediction_row; all rows are held out.
+  - `pred_idx`: Unique one-based input-row indices in the prediction order.
+  - `plots`: Named ggplot list: Cell_numbers, Cells_per_well, Prediction_recovery, Group_composition, Test_cell_support and optional Tissue_label (NULL if disabled/unavailable).
+  - `Settings`: Group/event/label channel names, expected-group order, support threshold, full-input policy, cofactor and resolved colors.
+
+```r
+Cell_recovery_QC <- qc_cell_recovery(xp, pe, train_set, sampling_preds, Merged_FCS$Cell_metadata, Pred_raw, Pred_bgc = Pred_bgc, xp_scaled = xp_scaled)
+Cell_recovery_QC$Overall_summary
+Cell_recovery_QC$Low_cell_groups
+```
+
+## qc-prediction-accuracy
+
+- **Function:** `qc_prediction_accuracy()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble and ggplot2. Scores raw target predictions only on held-out cells from their original measured FCS well, both pooled (Group = All) and separately for every expected group. All is a reserved group label. Nonfinite pairs are excluded and counted. Reports correlations, predictive R2, RMSE, MAE, signed prediction-minus-measurement bias and predicted/measured SD ratio. Undefined correlations or R2 fail QC; SD ratio below 0.5 is descriptive compression. Optional AUC uses average ranks for ties and requires sufficient positive/negative support. Does not score background-corrected predictions or fit a model. Writes no files and does not modify inputs.
+- **Inputs:**
+  - `Cell_recovery_QC`: List from qc_cell_recovery(), including aligned Predicted_metadata, pred_idx and Settings. Prediction rows must be testing-only and retain expected groups.
+  - `Pred_raw`: Numeric prediction matrix with unchanged event identifier and one prediction column per merged FCS filename in Infinity_annotation. Rows must align exactly with recovery metadata. If exploratory_channel is retained, it must match transformed measured values.
+  - `xp_scaled`: Transformed input matrix in original xp order, containing the unchanged event identifier and measured exploratory_channel. Use the same scale as Pred_raw; no transformations are performed here.
+  - `Infinity_annotation`: Nonempty data.frame containing Infinity_target and Infinity_isotype with merged filenames as row names. Filenames and targets must be unique/nonmissing; every isotype reference must be among retained targets. Filename columns in Pred_raw identify modeled targets.
+  - `exploratory_channel`: Character scalar; default "PE-A". Measured exploratory expression column in xp_scaled, used only for cells originating from each target well.
+  - `min_test_cells`: Integer scalar at least 3; default 20. Minimum finite measured/predicted pairs for a group/target to have sufficient validation support.
+  - `spearman_cutoff`: Numeric scalar from -1 to 1; default 0.3. Minimum Spearman correlation for QC pass (equality passes).
+  - `r2_cutoff`: Numeric scalar; default 0. Predictive R2 must be strictly greater than this value to pass. R2 is 1 - SSE/SST and may be negative; it is not squared correlation.
+  - `positivity_thresholds`: NULL (default) skips AUC. Otherwise a uniquely named finite numeric vector keyed by merged FCS filename (not biological target name). Thresholds are on the transformed measured scale; measured > threshold defines positivity.
+  - `min_auc_class_cells`: Positive integer scalar; default 5. Minimum finite positive and negative cells for rank-based AUC evaluation. AUC is descriptive and is not a QC-pass criterion.
+  - `plot_targets`: NULL (default) selects pooled-data best/worst antibody and best control by finite Spearman among sufficiently supported targets. Otherwise known biological target names for the built-in scatter plot.
+  - `colours`: NULL (default) inherits recovery-QC group colors; otherwise a named vector covering all expected groups.
+  - `verbose`: Logical scalar; default TRUE. Print accuracy summaries, statuses and target support classes.
+- **Outputs:**
+  - `Prediction_QC`: One row per target and pooled/expected group: source filename/type, total/finite/nonfinite counts, Pearson, Spearman, R2, RMSE, MAE, Bias, SDs/ratio, threshold/class counts/AUC, QC_status/pass, support and compression flags.
+  - `Prediction_summary`: Accuracy medians and pass/support/AUC counts by well type and group; core metric medians use sufficiently supported targets.
+  - `QC_status_summary`: Counts of target outcomes by type, group and status.
+  - `Target_QC`: Per-target all-group/any-group pass flags, minimum support, passing/insufficient group labels and Support_class.
+  - `Target_QC_wide`: Group-specific metric/status columns joined to per-target support summaries.
+  - `Group_comparison`: Two-group Spearman comparison table with minimum pair support and sufficient/insufficient class; NULL unless exactly two groups.
+  - `Heldout_expression`: One row per predicted cell, assigned to its original target: EventKey, Filename, Target, Isotype, Type, Group, Measured and Predicted. EventKey is the fixed output column name even when recovery uses a custom event_col.
+  - `Insufficient_test_cells`: Pooled/group metric rows with fewer than min_test_cells finite pairs.
+  - `Failed_predictions`: Sufficiently supported rows failing correlation, accuracy or defined-metric criteria.
+  - `Passed_predictions`: Pooled/group metric rows passing QC.
+  - `Isotype_prediction_QC`: All pooled/group metric rows for self-referencing controls.
+  - `Antibody_prediction_QC`: All pooled/group metric rows for antibody targets.
+  - `plots`: Named ggplot list: Prediction_accuracy, optional Group_comparison, QC_status, optional Measured_vs_predicted and Variance_preservation. Accuracy and variance plots are NULL without eligible finite supported metrics; scatter is NULL without finite selected target pairs.
+  - `Settings`: Expected groups, exploratory channel, support/correlation/R2 thresholds, optional positivity thresholds, minimum AUC class support, selected scatter targets and resolved colors.
+
+```r
+Prediction_accuracy_QC <- qc_prediction_accuracy(Cell_recovery_QC, Pred_raw, xp_scaled, Selection_QC$Infinity_annotation)
+Prediction_accuracy_QC$Prediction_summary
+Prediction_accuracy_QC$Target_QC
+```
+
+## plot-prediction-targets
+
+- **Function:** `plot_prediction_targets()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr and ggplot2; uses theme_cell(). Selects finite held-out measured/predicted pairs, preserves the requested target order and recovery group order, and facets groups by targets. Labels show finite pair count, Pearson, Spearman, predictive R2 and SD ratio from the QC result. Uses equal coordinate scales and a dashed identity line. Returns a plot without saving or altering QC results.
+- **Inputs:**
+  - `Prediction_accuracy_QC`: List returned by qc_prediction_accuracy(), containing Heldout_expression, Prediction_QC and Settings with expected_groups and colors.
+  - `targets`: Character vector of known biological Target names (not merged filenames), in desired facet order. Includes antibody or control targets. Unknown names cause an error.
+  - `point_size`: Numeric scalar; default 1. Size of held-out scatter points.
+  - `point_alpha`: Numeric scalar from 0 to 1; default 0.5. Point transparency.
+  - `colours`: NULL (default) uses prediction-QC Settings$colours; otherwise a named vector of colors for the expected groups.
+- **Outputs:**
+  - `return value`: A ggplot object with target/group facets, measured/predicted PE-expression points and per-facet QC statistics. No file is written.
+
+```r
+p <- plot_prediction_targets(Prediction_accuracy_QC, targets = c("CD3"), point_size = 0.8, point_alpha = 0.4)
+print(p)
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -485,6 +594,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - Inspect named values with `cell_qc_palettes$antibody_availability`, for example.
 - QC5 palettes: `plate_type`, `plate_status`, `plate_coverage`; sequential gradient: `plate_heatmap`.
 - QC6 palettes: `selection_status`, `selection_cutoff`, `selection_steps`, `marker_selection`.
+- Post-InfinityFlow palettes: `prediction_status` and `prediction_accents`; group colors are generated/inherited and returned in Settings.
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.

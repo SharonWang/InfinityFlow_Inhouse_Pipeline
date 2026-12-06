@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes fourteen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes seventeen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -45,6 +45,9 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, biological target names, original-to-final mappings, required controls, InfinityFlow annotations and a merge manifest.
 - `merge_fcs_for_infinityflow(...)` — writes selected per-well merged FCS files with global EventKey and returns cell-level provenance and export validation reports.
 - `get_backbone_specification(fcs_dir)` — retrieves channel names and marker descriptions; leaves `type` as `NA` for manual annotation.
+- `qc_cell_recovery(...)` — post-InfinityFlow QC1: validates cell identity, train/test separation, recovery and group composition.
+- `qc_prediction_accuracy(...)` — post-InfinityFlow QC2: scores original-well held-out predictions with correlation, predictive R2, errors, SD ratios and optional AUC.
+- `plot_prediction_targets(Prediction_accuracy_QC, targets)` — plots chosen biological targets with group-specific held-out accuracy statistics.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -122,11 +125,29 @@ backbone_specification$type[backbone_specification$name == "PE-A"] <- "explorato
 - Merged FCS channel descriptions come from the first selected file; the exploratory description is `Legend` and `EventKey` has no description.
 - Multiple exports per well/group are summed; confirm that exported populations do not overlap.
 
+## Post-InfinityFlow prediction QC
+
+- These steps follow model fitting/prediction; they are separate from pre-analysis QC1--QC6 above.
+- [Complete example and required upstream objects](scripts/example_prediction_qc.R).
+- Keep EventKey unchanged through parsing, transformation and prediction; metadata is matched by identity and prediction row order is verified.
+- Recovery QC diagnoses a 50 percent per-well training split; other split conventions produce diagnostic warnings.
+- Accuracy uses original-well held-out cells only; transformed measurements and raw model predictions must share the same scale.
+- Predictive R2 is `1 - SSE/SST`, so it can be negative. Optional AUC thresholds are named by merged filename and use the measured transformed scale.
+- These functions inspect existing outputs; they do not fit or run InfinityFlow.
+
+```r
+Cell_recovery_QC <- qc_cell_recovery(xp, pe, train_set, sampling_preds,
+    Merged_FCS$Cell_metadata, Pred_raw, xp_scaled = xp_scaled)
+Prediction_accuracy_QC <- qc_prediction_accuracy(Cell_recovery_QC, Pred_raw,
+    xp_scaled, Selection_QC$Infinity_annotation)
+print(plot_prediction_targets(Prediction_accuracy_QC, targets = c("CD3")))
+```
+
 ## Organization
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all fourteen documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all seventeen documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

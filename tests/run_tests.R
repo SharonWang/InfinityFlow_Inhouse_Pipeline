@@ -9,12 +9,14 @@ stopifnot(length(source_warnings) == 0L)
 source("tests/test_extended_qc.R")
 source("tests/test_final_qc.R")
 source("tests/test_merge_backbone.R")
+source("tests/test_prediction_qc.R")
 stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
 dir.create(work)
 run_tests <- function() {
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    test_prediction_qc()
     test_extended_qc()
     # Small complete Excel plate: duplicate marker, isotype match, blank.
     layout <- data.frame(Well = c("A1", "A2", "A3", "A4"),
@@ -110,7 +112,8 @@ run_tests <- function() {
         "get_fcs_data", "get_fcs_qc", "annotate_fcs_metadata", "qc_cell_number",
         "qc_missing_antibodies", "qc_isotype_availability", "qc_fluorescence",
         "qc_plate_layout", "qc_antibody_selection", "merge_fcs_for_infinityflow",
-        "get_backbone_specification"),
+        "get_backbone_specification", "qc_cell_recovery", "qc_prediction_accuracy",
+        "plot_prediction_targets"),
         function(name) is.function(env[[name]]), logical(1))),
         is.list(env$cell_qc_palettes))
     # Check each function's own Roxygen block against its formal parameters.

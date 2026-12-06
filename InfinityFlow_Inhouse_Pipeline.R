@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all fourteen functions and cell_qc_palettes.
+# Source this file once to load all seventeen functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -122,6 +122,17 @@ cell_qc_palettes$selection_cutoff <- c("Antibody well QC" = "#8C96C6", "Antibody
 cell_qc_palettes$selection_steps <- c("Expected antibodies" = "#D5D8DB", "Antibody well QC" = "#8C96C6", "Antibody + isotype QC" = "#69A9A4")
 
 cell_qc_palettes$marker_selection <- c("All antibodies retained" = "#69A9A4", "Partially retained" = "#B9D8C9", "Not retained" = "#D87A91")
+
+# Post-InfinityFlow prediction QC colors.
+cell_qc_palettes$prediction_status <- c(
+    "Pass" = "#69A9A4",
+    "Low correlation" = "#D87A91",
+    "Low predictive accuracy" = "#D5A54E",
+    "Undefined metrics" = "#8C96C6",
+    "Insufficient test cells" = "#D5D8DB",
+    "No test cells" = "#777777"
+)
+cell_qc_palettes$prediction_accents <- c(reference = "#999999", secondary_reference = "#777777", support_threshold = "#D95F5F")
 
 # ============================================================
 # theme_cell
@@ -12832,4 +12843,2502 @@ get_backbone_specification <- function(fcs_dir, verbose = TRUE) {
         print(backbone_specification)
     }
     return(backbone_specification)
+}
+
+# ============================================================
+# Post-InfinityFlow QC1: cell recovery and identity
+# ============================================================
+
+#' Post-InfinityFlow QC1: cell recovery and identity
+#'
+#' @description Requires dplyr, tidyr, tibble, ggplot2 and scales. Aligns original cell metadata
+#'   to input/prediction rows by the unmodified event identifier and rejects training/prediction
+#'   overlap or mismatched event order. Reports original, parsed, training, testing and
+#'   predicted counts by well/group. Checks a 50 percent per-well training convention
+#'   (floor(N_Input / 2)) and warns on deviations; this is a diagnostic assumption, not a
+#'   configurable split rule. Optional transformed and background-corrected matrices receive
+#'   alignment checks only. Does not run, train or transform an InfinityFlow model. Reads no
+#'   files, writes no files and does not modify inputs.
+#' @param xp Nonempty numeric input matrix used by InfinityFlow, with one row per parsed cell
+#'   and an untransformed unique finite event_col. Its row order defines pe, train_set and
+#'   sampling_preds.
+#' @param pe Character vector or factor of merged FCS filenames, one per xp row. Must equal
+#'   Merged_filename after matching Cell_metadata by event identity.
+#' @param train_set Vector with one binary value per xp row: 1 = training, 0 = testing.
+#'   Prediction indices must select testing cells only.
+#' @param sampling_preds Logical vector of length nrow(xp), or unique one-based integer indices
+#'   into xp. The selected order must match Pred_raw rows exactly.
+#' @param Cell_metadata Original merged cell metadata from merge_fcs_for_infinityflow().
+#'   Required columns: event_col, group_col, Merged_filename, WellID, Infinity_target,
+#'   Infinity_isotype and Type. Event identities must be unique/nonmissing and group labels
+#'   nonmissing.
+#' @param Pred_raw Numeric prediction matrix with rows in sampling_preds order and an unchanged
+#'   event_col. Row count and identity order must match the selected input cells.
+#' @param Pred_bgc NULL (default), or optional background-corrected prediction matrix with the
+#'   same number of prediction rows. If event_col is present, identity order is checked; if
+#'   absent, only row count is checked and a warning is issued.
+#' @param xp_scaled NULL (default), or transformed input matrix in exactly the same row order as
+#'   xp. Its event_col must remain unchanged; this argument validates alignment, not
+#'   transformation correctness.
+#' @param group_col Character scalar; default "Tissue". Cell_metadata column defining biological
+#'   groups. Output metadata receives a Group factor in expected_groups order.
+#' @param event_col Character scalar; default "EventKey". Provenance column shared by metadata,
+#'   input and predictions. Must retain original event identifiers through transformations.
+#' @param tissue_label_channel Character scalar; default "CFSE". Optional channel in xp for
+#'   descriptive input-versus-predicted group distributions. NULL disables this check; an
+#'   unavailable channel produces a warning and skips it.
+#' @param expected_groups NULL (default) uses group labels in Cell_metadata encounter order;
+#'   otherwise a unique nonmissing character vector containing exactly the metadata groups, in
+#'   desired display order.
+#' @param min_test_cells Positive integer scalar; default 20. Minimum predicted held-out cells
+#'   per original well/group for recovery support status Pass.
+#' @param require_all_input Logical scalar; default TRUE. Require xp to contain exactly the
+#'   original metadata event set. FALSE permits a subset, while retaining original-cell reports
+#'   and unmatched/unparsed counts.
+#' @param cofactor Positive finite numeric scalar; default 150. Used only for asinh(raw
+#'   tissue-label expression / cofactor) in descriptive fluorescence plots.
+#' @param colours NULL (default) generates a named scales hue palette; otherwise a named color
+#'   vector covering all expected groups. Resolved colors are returned in Settings.
+#' @param verbose Logical scalar; default TRUE. Print recovery, group composition and
+#'   validation-support summaries.
+#' @return A named list containing:
+#' \describe{
+#' \item{Overall_summary}{One-row original/input/training/testing/predicted cell and well
+#'   counts, recovery percentages, alignment flags and training-split diagnostics.}
+#' \item{Group_summary}{Stage cell counts, fractions, composition changes and recovery
+#'   percentages by biological group.}
+#' \item{Group_type_summary}{Stage counts, per-well prediction support and recovery percentages
+#'   by group and well type.}
+#' \item{Well_summary}{Per-well totals, group support, all-group pass flag and expected/observed
+#'   50 percent training-split diagnostics.}
+#' \item{Well_group_summary}{Per-original-well/group stage counts, unparsed/unpredicted test
+#'   counts, percentages and QC_status/pass. Does not invent combinations absent from
+#'   Cell_metadata.}
+#' \item{Low_cell_groups}{Well/group rows failing recovery support, including zero input or
+#'   prediction cells.}
+#' \item{Failed_wells}{Wells without passing support in every expected group.}
+#' \item{Training_split_failures}{Wells whose training count differs from floor(N_Input / 2).}
+#' \item{Tissue_label_summary}{Optional group/stage cell counts, raw/asinh medians and asinh
+#'   IQR; NULL when disabled or channel absent.}
+#' \item{Input_metadata}{Cell_metadata reordered to xp, with Group, Training, Testing, Predicted
+#'   and InfinityFlow_row.}
+#' \item{Predicted_metadata}{Input_metadata in exact prediction-row order, plus Prediction_row;
+#'   all rows are held out.}
+#' \item{pred_idx}{Unique one-based input-row indices in the prediction order.}
+#' \item{plots}{Named ggplot list: Cell_numbers, Cells_per_well, Prediction_recovery,
+#'   Group_composition, Test_cell_support and optional Tissue_label (NULL if
+#'   disabled/unavailable).}
+#' \item{Settings}{Group/event/label channel names, expected-group order, support threshold,
+#'   full-input policy, cofactor and resolved colors.}
+#' }
+#' @examples
+#' \dontrun{
+#' Cell_recovery_QC <- qc_cell_recovery(xp, pe, train_set, sampling_preds, Merged_FCS$Cell_metadata, Pred_raw, Pred_bgc = Pred_bgc, xp_scaled = xp_scaled)
+#' Cell_recovery_QC$Overall_summary
+#' Cell_recovery_QC$Low_cell_groups
+#' }
+qc_cell_recovery <- function(
+    xp,
+    pe,
+    train_set,
+    sampling_preds,
+    Cell_metadata,
+    Pred_raw,
+    Pred_bgc = NULL,
+    xp_scaled = NULL,
+    group_col = "Tissue",
+    event_col = "EventKey",
+    tissue_label_channel = "CFSE",
+    expected_groups = NULL,
+    min_test_cells = 20L,
+    require_all_input = TRUE,
+    cofactor = 150,
+    colours = NULL,
+    verbose = TRUE
+) {
+    # Keep all dependencies local so a single source() call is sufficient.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("scales", quietly = TRUE)) stop("The scales package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Validate arguments
+    # --------------------------------------------------------
+    stopifnot(
+        all(
+            c(
+                event_col,
+                group_col,
+                "Merged_filename",
+                "WellID",
+                "Infinity_target",
+                "Infinity_isotype",
+                "Type"
+            ) %in% colnames(Cell_metadata)
+        ),
+        event_col %in% colnames(xp),
+        event_col %in% colnames(Pred_raw),
+        !anyNA(Cell_metadata[[event_col]]),
+        !anyDuplicated(Cell_metadata[[event_col]]),
+        !anyNA(Cell_metadata[[group_col]]),
+        nrow(xp) > 0L,
+        length(min_test_cells) == 1L,
+        is.finite(min_test_cells),
+        min_test_cells >= 1,
+        min_test_cells == floor(min_test_cells),
+        length(cofactor) == 1L,
+        is.finite(cofactor),
+        cofactor > 0
+    )
+    if (is.null(expected_groups)) {
+        expected_groups <- unique(
+            as.character(
+                Cell_metadata[[group_col]]
+            )
+        )
+    }
+    expected_groups <- as.character(
+        expected_groups
+    )
+    stopifnot(
+        length(expected_groups) > 0L,
+        !anyNA(expected_groups),
+        !anyDuplicated(expected_groups),
+        setequal(
+            expected_groups,
+            unique(
+                as.character(
+                    Cell_metadata[[group_col]]
+                )
+            )
+        )
+    )
+    if (is.null(colours)) {
+        colours <- setNames(
+            scales::hue_pal()(
+                length(expected_groups)
+            ),
+            expected_groups
+        )
+    }
+    stopifnot(
+        all(
+            expected_groups %in% names(colours)
+        )
+    )
+    # --------------------------------------------------------
+    # 2. Validate official InfinityFlow data structures
+    # --------------------------------------------------------
+    n_input <- nrow(xp)
+    pe <- as.character(pe)
+    train_set <- as.vector(train_set)
+    stopifnot(
+        length(pe) == n_input,
+        length(train_set) == n_input,
+        !anyNA(pe),
+        !anyNA(train_set),
+        all(train_set %in% c(0, 1))
+    )
+    # --------------------------------------------------------
+    # 3. Identify prediction events
+    #
+    # Supports both integer indices and logical vectors.
+    # --------------------------------------------------------
+    if (is.logical(sampling_preds)) {
+        stopifnot(
+            length(sampling_preds) == n_input,
+            !anyNA(sampling_preds)
+        )
+        pred_idx <- which(
+            sampling_preds
+        )
+    } else {
+        sampling_preds <- as.vector(
+            sampling_preds
+        )
+        stopifnot(
+            is.numeric(sampling_preds),
+            all(is.finite(sampling_preds)),
+            all(
+                sampling_preds ==
+                    floor(sampling_preds)
+            ),
+            all(sampling_preds >= 1),
+            all(sampling_preds <= n_input)
+        )
+        pred_idx <- as.integer(
+            sampling_preds
+        )
+    }
+    stopifnot(
+        length(pred_idx) > 0L,
+        !anyDuplicated(pred_idx),
+        all(train_set[pred_idx] == 0),
+        nrow(Pred_raw) == length(pred_idx)
+    )
+    # --------------------------------------------------------
+    # 4. Validate EventKey
+    # --------------------------------------------------------
+    input_event_ids <- as.numeric(
+        xp[, event_col]
+    )
+    predicted_event_ids <- as.numeric(
+        Pred_raw[, event_col]
+    )
+    stopifnot(
+        all(is.finite(input_event_ids)),
+        !anyDuplicated(input_event_ids),
+        !anyDuplicated(predicted_event_ids),
+        all(
+            input_event_ids %in%
+                Cell_metadata[[event_col]]
+        ),
+        identical(
+            predicted_event_ids,
+            input_event_ids[pred_idx]
+        )
+    )
+    # Check whether input downsampling occurred.
+    if (require_all_input) {
+        stopifnot(
+            setequal(
+                input_event_ids,
+                Cell_metadata[[event_col]]
+            )
+        )
+    }
+    # --------------------------------------------------------
+    # 5. Validate transformed expression
+    # --------------------------------------------------------
+    scaled_alignment_checked <- FALSE
+    if (!is.null(xp_scaled)) {
+        stopifnot(
+            nrow(xp_scaled) == n_input,
+            event_col %in%
+                colnames(xp_scaled),
+            identical(
+                as.numeric(
+                    xp_scaled[, event_col]
+                ),
+                input_event_ids
+            )
+        )
+        scaled_alignment_checked <- TRUE
+    }
+    # --------------------------------------------------------
+    # 6. Validate background-corrected predictions
+    # --------------------------------------------------------
+    bgc_alignment_checked <- FALSE
+    if (!is.null(Pred_bgc)) {
+        stopifnot(
+            nrow(Pred_bgc) ==
+                length(pred_idx)
+        )
+        if (event_col %in% colnames(Pred_bgc)) {
+            stopifnot(
+                identical(
+                    as.numeric(
+                        Pred_bgc[, event_col]
+                    ),
+                    predicted_event_ids
+                )
+            )
+            bgc_alignment_checked <- TRUE
+        } else {
+            warning(
+                "Pred_bgc does not contain ",
+                event_col,
+                ". Only row counts were validated."
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 7. Recover metadata for parsed input cells
+    # --------------------------------------------------------
+    metadata_idx <- match(
+        input_event_ids,
+        Cell_metadata[[event_col]]
+    )
+    stopifnot(
+        !anyNA(metadata_idx)
+    )
+    Input_metadata <- Cell_metadata[
+        metadata_idx,
+        ,
+        drop = FALSE
+    ]
+    stopifnot(
+        all(
+            Input_metadata[[event_col]] ==
+                input_event_ids
+        ),
+        all(
+            as.character(
+                Input_metadata$Merged_filename
+            ) == pe
+        )
+    )
+    Input_metadata$Group <- factor(
+        Input_metadata[[group_col]],
+        levels = expected_groups
+    )
+    Input_metadata$Training <-
+        train_set == 1
+    Input_metadata$Testing <-
+        train_set == 0
+    Input_metadata$Predicted <-
+        seq_len(n_input) %in% pred_idx
+    Input_metadata$InfinityFlow_row <-
+        seq_len(n_input)
+    # --------------------------------------------------------
+    # 8. Recover predicted cell metadata
+    # --------------------------------------------------------
+    Predicted_metadata <- Input_metadata[
+        pred_idx,
+        ,
+        drop = FALSE
+    ]
+    Predicted_metadata$Prediction_row <-
+        seq_len(nrow(Predicted_metadata))
+    stopifnot(
+        all(
+            Predicted_metadata[[event_col]] ==
+                predicted_event_ids
+        ),
+        all(Predicted_metadata$Predicted),
+        all(Predicted_metadata$Testing),
+        !any(Predicted_metadata$Training)
+    )
+    # --------------------------------------------------------
+    # 9. Map all original input cells to their processing status
+    #
+    # Includes cells excluded during input downsampling.
+    # --------------------------------------------------------
+    All_metadata <- as.data.frame(
+        Cell_metadata
+    )
+    All_metadata$Group <- factor(
+        All_metadata[[group_col]],
+        levels = expected_groups
+    )
+    All_metadata$Parsed <-
+        All_metadata[[event_col]] %in%
+        input_event_ids
+    All_metadata$Training <-
+        All_metadata[[event_col]] %in%
+        input_event_ids[train_set == 1]
+    All_metadata$Testing <-
+        All_metadata[[event_col]] %in%
+        input_event_ids[train_set == 0]
+    All_metadata$Predicted <-
+        All_metadata[[event_col]] %in%
+        predicted_event_ids
+    # --------------------------------------------------------
+    # 10. Summarize cell numbers by well and group
+    # --------------------------------------------------------
+    Well_group_summary <- All_metadata %>%
+        dplyr::group_by(
+            Merged_filename,
+            WellID,
+            Infinity_target,
+            Infinity_isotype,
+            Type,
+            Group
+        ) %>%
+        dplyr::summarise(
+            N_Original = dplyr::n(),
+            N_Input = sum(Parsed),
+            N_Training = sum(Training),
+            N_Testing = sum(Testing),
+            N_Predicted = sum(Predicted),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            N_Not_parsed =
+                N_Original - N_Input,
+            N_Test_not_predicted =
+                N_Testing - N_Predicted,
+            Input_recovery_pct = dplyr::if_else(
+                N_Original > 0,
+                100 * N_Input / N_Original,
+                NA_real_
+            ),
+            Training_pct = dplyr::if_else(
+                N_Input > 0,
+                100 * N_Training / N_Input,
+                NA_real_
+            ),
+            Prediction_pct = dplyr::if_else(
+                N_Input > 0,
+                100 * N_Predicted / N_Input,
+                NA_real_
+            ),
+            Test_recovery_pct = dplyr::if_else(
+                N_Testing > 0,
+                100 * N_Predicted / N_Testing,
+                NA_real_
+            ),
+            QC_status = dplyr::case_when(
+                N_Input == 0 ~
+                    "No input cells",
+                N_Predicted == 0 ~
+                    "No prediction cells",
+                N_Predicted < min_test_cells ~
+                    "Insufficient test cells",
+                TRUE ~ "Pass"
+            ),
+            QC_pass = QC_status == "Pass"
+        )
+    stopifnot(
+        all(
+            Well_group_summary$N_Input ==
+                Well_group_summary$N_Training +
+                Well_group_summary$N_Testing
+        ),
+        all(
+            Well_group_summary$N_Predicted <=
+                Well_group_summary$N_Testing
+        )
+    )
+    # --------------------------------------------------------
+    # 11. Summarize physical wells
+    # --------------------------------------------------------
+    Well_summary <- Well_group_summary %>%
+        dplyr::group_by(
+            Merged_filename,
+            WellID,
+            Infinity_target,
+            Infinity_isotype,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Groups = dplyr::n_distinct(Group),
+            N_Original = sum(N_Original),
+            N_Input = sum(N_Input),
+            N_Training = sum(N_Training),
+            N_Testing = sum(N_Testing),
+            N_Predicted = sum(N_Predicted),
+            Min_group_predicted = min(
+                N_Predicted
+            ),
+            Max_group_predicted = max(
+                N_Predicted
+            ),
+            N_Groups_pass = sum(QC_pass),
+            All_groups_pass =
+                N_Groups == length(expected_groups) &&
+                all(QC_pass),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Prediction_pct = dplyr::if_else(
+                N_Input > 0,
+                100 * N_Predicted / N_Input,
+                NA_real_
+            ),
+            Expected_training = floor(
+                N_Input / 2
+            ),
+            Training_split_pass =
+                N_Training == Expected_training
+        )
+    # --------------------------------------------------------
+    # 12. Summarize by group and antibody type
+    # --------------------------------------------------------
+    Group_type_summary <- Well_group_summary %>%
+        dplyr::group_by(
+            Group,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Wells = dplyr::n_distinct(
+                WellID
+            ),
+            N_Original = sum(N_Original),
+            N_Input = sum(N_Input),
+            N_Training = sum(N_Training),
+            N_Testing = sum(N_Testing),
+            N_Predicted = sum(N_Predicted),
+            Median_predicted_per_well = median(
+                N_Predicted
+            ),
+            N_Wells_pass = sum(QC_pass),
+            N_Wells_failed = sum(!QC_pass),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Prediction_pct = dplyr::if_else(
+                N_Input > 0,
+                100 * N_Predicted / N_Input,
+                NA_real_
+            ),
+            Test_recovery_pct = dplyr::if_else(
+                N_Testing > 0,
+                100 * N_Predicted / N_Testing,
+                NA_real_
+            )
+        )
+    # --------------------------------------------------------
+    # 13. Summarize by experimental group
+    # --------------------------------------------------------
+    Group_summary <- Group_type_summary %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Original = sum(N_Original),
+            N_Input = sum(N_Input),
+            N_Training = sum(N_Training),
+            N_Testing = sum(N_Testing),
+            N_Predicted = sum(N_Predicted),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Original_fraction =
+                N_Original /
+                sum(N_Original),
+            Input_fraction =
+                N_Input /
+                sum(N_Input),
+            Predicted_fraction =
+                N_Predicted /
+                sum(N_Predicted),
+            Fraction_change_pct =
+                100 * (
+                    Predicted_fraction -
+                    Input_fraction
+                ),
+            Prediction_pct = dplyr::if_else(
+                N_Input > 0,
+                100 * N_Predicted / N_Input,
+                NA_real_
+            ),
+            Test_recovery_pct = dplyr::if_else(
+                N_Testing > 0,
+                100 * N_Predicted / N_Testing,
+                NA_real_
+            )
+        )
+    # --------------------------------------------------------
+    # 14. Overall summary
+    # --------------------------------------------------------
+    Overall_summary <- tibble::tibble(
+        N_Original_cells = nrow(Cell_metadata),
+        N_Input_cells = n_input,
+        N_Training_cells = sum(
+            train_set == 1
+        ),
+        N_Testing_cells = sum(
+            train_set == 0
+        ),
+        N_Predicted_cells = length(
+            pred_idx
+        ),
+        N_Original_wells = dplyr::n_distinct(
+            Cell_metadata$WellID
+        ),
+        N_Predicted_wells = dplyr::n_distinct(
+            Predicted_metadata$WellID
+        ),
+        N_Antibodies = sum(
+            Well_summary$Type == "Antibody"
+        ),
+        N_Isotypes = sum(
+            Well_summary$Type == "Isotype"
+        ),
+        Input_recovery_pct =
+            100 * n_input /
+            nrow(Cell_metadata),
+        Prediction_pct =
+            100 * length(pred_idx) /
+            n_input,
+        Test_recovery_pct =
+            100 * length(pred_idx) /
+            sum(train_set == 0),
+        Event_alignment_pass = TRUE,
+        Training_prediction_overlap = sum(
+            train_set[pred_idx] == 1
+        ),
+        All_training_splits_pass = all(
+            Well_summary$Training_split_pass
+        ),
+        Scaled_alignment_checked =
+            scaled_alignment_checked,
+        BGC_alignment_checked =
+            bgc_alignment_checked
+    )
+    # --------------------------------------------------------
+    # 15. Identify wells with insufficient validation cells
+    # --------------------------------------------------------
+    Low_cell_groups <- Well_group_summary %>%
+        dplyr::filter(
+            !QC_pass
+        ) %>%
+        dplyr::arrange(
+            N_Predicted
+        )
+    Failed_wells <- Well_summary %>%
+        dplyr::filter(
+            !All_groups_pass
+        ) %>%
+        dplyr::arrange(
+            Min_group_predicted
+        )
+    Training_split_failures <- Well_summary %>%
+        dplyr::filter(
+            !Training_split_pass
+        )
+    if (nrow(Training_split_failures) > 0L) {
+        warning(
+            "Unexpected training split detected in ",
+            nrow(Training_split_failures),
+            " wells."
+        )
+    }
+    # --------------------------------------------------------
+    # 16. Plot 1: cell numbers across processing stages
+    # --------------------------------------------------------
+    Stage_order <- c(
+        "Original",
+        "Input",
+        "Training",
+        "Testing",
+        "Predicted"
+    )
+    Stage_labels <- c(
+        N_Original = "Original",
+        N_Input = "Input",
+        N_Training = "Training",
+        N_Testing = "Testing",
+        N_Predicted = "Predicted"
+    )
+    Cell_number_plot_data <- Group_type_summary %>%
+        tidyr::pivot_longer(
+            cols = dplyr::all_of(
+                names(Stage_labels)
+            ),
+            names_to = "Stage",
+            values_to = "N_Cells"
+        ) %>%
+        dplyr::mutate(
+            Stage = factor(
+                unname(
+                    Stage_labels[Stage]
+                ),
+                levels = Stage_order
+            )
+        )
+    p_cell_numbers <- ggplot2::ggplot(
+        Cell_number_plot_data,
+        ggplot2::aes(
+            x = Stage,
+            y = N_Cells,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.7,
+            position = ggplot2::position_dodge(
+                width = 0.8
+            )
+        ) +
+        ggplot2::facet_wrap(
+            ~ Type,
+            scales = "free_y"
+        ) +
+        ggplot2::scale_fill_manual(
+            values = colours
+        ) +
+        ggplot2::scale_y_continuous(
+            labels = scales::label_comma(),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.1)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of cells",
+            title = "InfinityFlow cell recovery"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            axis.text.x = ggplot2::element_text(
+                angle = 35,
+                hjust = 1
+            )
+        )
+    # --------------------------------------------------------
+    # 17. Plot 2: cell numbers per physical well
+    # --------------------------------------------------------
+    Cell_number_per_well <- Well_group_summary %>%
+        tidyr::pivot_longer(
+            cols = c(
+                N_Input,
+                N_Training,
+                N_Testing,
+                N_Predicted
+            ),
+            names_to = "Stage",
+            values_to = "N_Cells"
+        ) %>%
+        dplyr::mutate(
+            Stage = factor(
+                unname(
+                    Stage_labels[Stage]
+                ),
+                levels = Stage_order[-1]
+            )
+        )
+    p_cells_per_well <- ggplot2::ggplot(
+        Cell_number_per_well,
+        ggplot2::aes(
+            x = Group,
+            y = N_Cells,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_violin(
+            trim = TRUE,
+            alpha = 0.6,
+            linewidth = 0.3
+        ) +
+        ggplot2::geom_boxplot(
+            width = 0.12,
+            outlier.shape = NA,
+            fill = "white",
+            linewidth = 0.4
+        ) +
+        ggplot2::geom_jitter(
+            width = 0.12,
+            size = 0.7,
+            alpha = 0.4
+        ) +
+        ggplot2::facet_grid(
+            Type ~ Stage,
+            scales = "free_y"
+        ) +
+        ggplot2::scale_fill_manual(
+            values = colours
+        ) +
+        ggplot2::scale_y_continuous(
+            expand = ggplot2::expansion(
+                mult = c(0, 0.05)
+            )
+        ) +
+        ggplot2::expand_limits(y = 0) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Cells per well",
+            title = "Cell numbers per physical well"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 18. Plot 3: prediction recovery rate per well
+    # --------------------------------------------------------
+    p_prediction_recovery <- ggplot2::ggplot(
+        Well_group_summary,
+        ggplot2::aes(
+            x = Group,
+            y = Prediction_pct,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_hline(
+            yintercept = 50,
+            linetype = "dashed",
+            colour = "#999999"
+        ) +
+        ggplot2::geom_violin(
+            alpha = 0.6,
+            trim = TRUE,
+            linewidth = 0.3
+        ) +
+        ggplot2::geom_boxplot(
+            width = 0.12,
+            outlier.shape = NA,
+            fill = "white"
+        ) +
+        ggplot2::geom_jitter(
+            width = 0.12,
+            size = 0.8,
+            alpha = 0.4
+        ) +
+        ggplot2::facet_wrap(~ Type) +
+        ggplot2::scale_fill_manual(
+            values = colours
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, 100),
+            breaks = seq(0, 100, 25)
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Predicted / input cells (%)",
+            title = "Prediction recovery per well"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 19. Plot 4: group composition
+    # --------------------------------------------------------
+    Composition_plot_data <- Group_summary %>%
+        tidyr::pivot_longer(
+            cols = c(
+                N_Original,
+                N_Input,
+                N_Training,
+                N_Testing,
+                N_Predicted
+            ),
+            names_to = "Stage",
+            values_to = "N_Cells"
+        ) %>%
+        dplyr::mutate(
+            Stage = factor(
+                unname(
+                    Stage_labels[Stage]
+                ),
+                levels = Stage_order
+            )
+        ) %>%
+        dplyr::group_by(Stage) %>%
+        dplyr::mutate(
+            Fraction = N_Cells /
+                sum(N_Cells)
+        ) %>%
+        dplyr::ungroup()
+    p_group_composition <- ggplot2::ggplot(
+        Composition_plot_data,
+        ggplot2::aes(
+            x = Stage,
+            y = Fraction,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.7
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(
+                label = scales::percent(
+                    Fraction,
+                    accuracy = 0.1
+                )
+            ),
+            position = ggplot2::position_stack(
+                vjust = 0.5
+            ),
+            colour = "white",
+            size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(
+            values = colours
+        ) +
+        ggplot2::scale_y_continuous(
+            labels = scales::label_percent(),
+            expand = ggplot2::expansion(
+                mult = c(0, 0)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Cell composition",
+            title = "Group composition across stages"
+        ) +
+        theme_cell()
+    # --------------------------------------------------------
+    # 20. Plot 5: number of held-out prediction cells
+    # --------------------------------------------------------
+    p_test_cell_support <- ggplot2::ggplot(
+        Well_group_summary,
+        ggplot2::aes(
+            x = Group,
+            y = N_Predicted,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_hline(
+            yintercept = min_test_cells,
+            linetype = "dashed",
+            colour = "#D95F5F"
+        ) +
+        ggplot2::geom_violin(
+            trim = TRUE,
+            alpha = 0.6,
+            linewidth = 0.3
+        ) +
+        ggplot2::geom_boxplot(
+            width = 0.12,
+            outlier.shape = NA,
+            fill = "white"
+        ) +
+        ggplot2::geom_jitter(
+            width = 0.12,
+            size = 0.8,
+            alpha = 0.5
+        ) +
+        ggplot2::facet_wrap(
+            ~ Type,
+            scales = "free_y"
+        ) +
+        ggplot2::scale_fill_manual(
+            values = colours
+        ) +
+        ggplot2::expand_limits(y = 0) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Held-out prediction cells per well",
+            title = "Prediction validation support",
+            subtitle = paste0(
+                "Minimum cells per group = ",
+                min_test_cells
+            )
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 21. Tissue-label fluorescence QC
+    #
+    # For the current experiment: CFSE.
+    # Uses original measurements from xp, not imputation.
+    # --------------------------------------------------------
+    Tissue_label_summary <- NULL
+    Tissue_label_plot_data <- NULL
+    p_tissue_label <- NULL
+    if (!is.null(tissue_label_channel)) {
+        if (
+            tissue_label_channel %in%
+            colnames(xp)
+        ) {
+            label_expression <- as.numeric(
+                xp[, tissue_label_channel]
+            )
+            Tissue_label_plot_data <- dplyr::bind_rows(
+                tibble::tibble(
+                    Group = Input_metadata$Group,
+                    Stage = "Input",
+                    Expression = label_expression
+                ),
+                tibble::tibble(
+                    Group = Predicted_metadata$Group,
+                    Stage = "Predicted",
+                    Expression =
+                        label_expression[pred_idx]
+                )
+            ) %>%
+                dplyr::filter(
+                    is.finite(Expression)
+                ) %>%
+                dplyr::mutate(
+                    Expression_asinh = asinh(
+                        Expression / cofactor
+                    ),
+                    Stage = factor(
+                        Stage,
+                        levels = c(
+                            "Input",
+                            "Predicted"
+                        )
+                    )
+                )
+            Tissue_label_summary <-
+                Tissue_label_plot_data %>%
+                dplyr::group_by(
+                    Group,
+                    Stage
+                ) %>%
+                dplyr::summarise(
+                    N_Cells = dplyr::n(),
+                    Median_expression = median(
+                        Expression
+                    ),
+                    Median_asinh = median(
+                        Expression_asinh
+                    ),
+                    IQR_asinh = stats::IQR(
+                        Expression_asinh
+                    ),
+                    .groups = "drop"
+                )
+            p_tissue_label <- ggplot2::ggplot(
+                Tissue_label_plot_data,
+                ggplot2::aes(
+                    x = Expression_asinh,
+                    colour = Group,
+                    fill = Group
+                )
+            ) +
+                ggplot2::geom_density(
+                    alpha = 0.3,
+                    linewidth = 0.7
+                ) +
+                ggplot2::facet_wrap(
+                    ~ Stage,
+                    ncol = 2
+                ) +
+                ggplot2::scale_fill_manual(
+                    values = colours
+                ) +
+                ggplot2::scale_colour_manual(
+                    values = colours
+                ) +
+                ggplot2::labs(
+                    x = paste0(
+                        tissue_label_channel,
+                        " [asinh(x / ",
+                        cofactor,
+                        ")]"
+                    ),
+                    y = "Density",
+                    title = paste0(
+                        tissue_label_channel,
+                        " distribution before and after prediction"
+                    )
+                ) +
+                theme_cell()
+        } else {
+            warning(
+                "Tissue-label channel not found: ",
+                tissue_label_channel,
+                ". Skipping fluorescence QC."
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 22. Print summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat(
+            "\n========================================\n"
+        )
+        cat(
+            "QC1. InfinityFlow cell recovery\n"
+        )
+        cat(
+            "========================================\n\n"
+        )
+        print(
+            t(as.data.frame(Overall_summary)),
+            quote = FALSE
+        )
+        cat("\nGroup summary:\n")
+        print(
+            as.data.frame(Group_summary),
+            row.names = FALSE
+        )
+        cat("\nGroup and antibody type:\n")
+        print(
+            as.data.frame(Group_type_summary),
+            row.names = FALSE
+        )
+        cat("\nValidation support:\n")
+        print(
+            Well_group_summary %>%
+                dplyr::count(
+                    Type,
+                    Group,
+                    QC_status
+                ),
+            n = Inf
+        )
+        cat(
+            "\n========================================\n"
+        )
+    }
+    # --------------------------------------------------------
+    # 23. Return QC outputs
+    # --------------------------------------------------------
+    return(list(
+        Overall_summary =
+            Overall_summary,
+        Group_summary =
+            Group_summary,
+        Group_type_summary =
+            Group_type_summary,
+        Well_summary =
+            Well_summary,
+        Well_group_summary =
+            Well_group_summary,
+        Low_cell_groups =
+            Low_cell_groups,
+        Failed_wells =
+            Failed_wells,
+        Training_split_failures =
+            Training_split_failures,
+        Tissue_label_summary =
+            Tissue_label_summary,
+        Input_metadata =
+            Input_metadata,
+        Predicted_metadata =
+            Predicted_metadata,
+        pred_idx =
+            pred_idx,
+        plots = list(
+            Cell_numbers =
+                p_cell_numbers,
+            Cells_per_well =
+                p_cells_per_well,
+            Prediction_recovery =
+                p_prediction_recovery,
+            Group_composition =
+                p_group_composition,
+            Test_cell_support =
+                p_test_cell_support,
+            Tissue_label =
+                p_tissue_label
+        ),
+        Settings = list(
+            group_col = group_col,
+            event_col = event_col,
+            expected_groups = expected_groups,
+            tissue_label_channel =
+                tissue_label_channel,
+            min_test_cells = min_test_cells,
+            require_all_input = require_all_input,
+            cofactor = cofactor,
+            colours = colours
+        )
+    ))
+}
+
+
+# ============================================================
+# Post-InfinityFlow QC2: held-out prediction accuracy
+# ============================================================
+
+#' Post-InfinityFlow QC2: held-out prediction accuracy
+#'
+#' @description Requires dplyr, tidyr, tibble and ggplot2. Scores raw target predictions only on
+#'   held-out cells from their original measured FCS well, both pooled (Group = All) and
+#'   separately for every expected group. All is a reserved group label. Nonfinite pairs are
+#'   excluded and counted. Reports correlations, predictive R2, RMSE, MAE, signed
+#'   prediction-minus-measurement bias and predicted/measured SD ratio. Undefined correlations
+#'   or R2 fail QC; SD ratio below 0.5 is descriptive compression. Optional AUC uses average
+#'   ranks for ties and requires sufficient positive/negative support. Does not score
+#'   background-corrected predictions or fit a model. Writes no files and does not modify
+#'   inputs.
+#' @param Cell_recovery_QC List from qc_cell_recovery(), including aligned Predicted_metadata,
+#'   pred_idx and Settings. Prediction rows must be testing-only and retain expected groups.
+#' @param Pred_raw Numeric prediction matrix with unchanged event identifier and one prediction
+#'   column per merged FCS filename in Infinity_annotation. Rows must align exactly with
+#'   recovery metadata. If exploratory_channel is retained, it must match transformed measured
+#'   values.
+#' @param xp_scaled Transformed input matrix in original xp order, containing the unchanged
+#'   event identifier and measured exploratory_channel. Use the same scale as Pred_raw; no
+#'   transformations are performed here.
+#' @param Infinity_annotation Nonempty data.frame containing Infinity_target and
+#'   Infinity_isotype with merged filenames as row names. Filenames and targets must be
+#'   unique/nonmissing; every isotype reference must be among retained targets. Filename columns
+#'   in Pred_raw identify modeled targets.
+#' @param exploratory_channel Character scalar; default "PE-A". Measured exploratory expression
+#'   column in xp_scaled, used only for cells originating from each target well.
+#' @param min_test_cells Integer scalar at least 3; default 20. Minimum finite
+#'   measured/predicted pairs for a group/target to have sufficient validation support.
+#' @param spearman_cutoff Numeric scalar from -1 to 1; default 0.3. Minimum Spearman correlation
+#'   for QC pass (equality passes).
+#' @param r2_cutoff Numeric scalar; default 0. Predictive R2 must be strictly greater than this
+#'   value to pass. R2 is 1 - SSE/SST and may be negative; it is not squared correlation.
+#' @param positivity_thresholds NULL (default) skips AUC. Otherwise a uniquely named finite
+#'   numeric vector keyed by merged FCS filename (not biological target name). Thresholds are on
+#'   the transformed measured scale; measured > threshold defines positivity.
+#' @param min_auc_class_cells Positive integer scalar; default 5. Minimum finite positive and
+#'   negative cells for rank-based AUC evaluation. AUC is descriptive and is not a QC-pass
+#'   criterion.
+#' @param plot_targets NULL (default) selects pooled-data best/worst antibody and best control
+#'   by finite Spearman among sufficiently supported targets. Otherwise known biological target
+#'   names for the built-in scatter plot.
+#' @param colours NULL (default) inherits recovery-QC group colors; otherwise a named vector
+#'   covering all expected groups.
+#' @param verbose Logical scalar; default TRUE. Print accuracy summaries, statuses and target
+#'   support classes.
+#' @return A named list containing:
+#' \describe{
+#' \item{Prediction_QC}{One row per target and pooled/expected group: source filename/type,
+#'   total/finite/nonfinite counts, Pearson, Spearman, R2, RMSE, MAE, Bias, SDs/ratio,
+#'   threshold/class counts/AUC, QC_status/pass, support and compression flags.}
+#' \item{Prediction_summary}{Accuracy medians and pass/support/AUC counts by well type and
+#'   group; core metric medians use sufficiently supported targets.}
+#' \item{QC_status_summary}{Counts of target outcomes by type, group and status.}
+#' \item{Target_QC}{Per-target all-group/any-group pass flags, minimum support,
+#'   passing/insufficient group labels and Support_class.}
+#' \item{Target_QC_wide}{Group-specific metric/status columns joined to per-target support
+#'   summaries.}
+#' \item{Group_comparison}{Two-group Spearman comparison table with minimum pair support and
+#'   sufficient/insufficient class; NULL unless exactly two groups.}
+#' \item{Heldout_expression}{One row per predicted cell, assigned to its original target:
+#'   EventKey, Filename, Target, Isotype, Type, Group, Measured and Predicted. EventKey is the
+#'   fixed output column name even when recovery uses a custom event_col.}
+#' \item{Insufficient_test_cells}{Pooled/group metric rows with fewer than min_test_cells finite
+#'   pairs.}
+#' \item{Failed_predictions}{Sufficiently supported rows failing correlation, accuracy or
+#'   defined-metric criteria.}
+#' \item{Passed_predictions}{Pooled/group metric rows passing QC.}
+#' \item{Isotype_prediction_QC}{All pooled/group metric rows for self-referencing controls.}
+#' \item{Antibody_prediction_QC}{All pooled/group metric rows for antibody targets.}
+#' \item{plots}{Named ggplot list: Prediction_accuracy, optional Group_comparison, QC_status,
+#'   optional Measured_vs_predicted and Variance_preservation. Accuracy/variance plots are
+#'   NULL without eligible finite supported metrics; scatter is NULL without finite selected
+#'   target pairs.}
+#' \item{Settings}{Expected groups, exploratory channel, support/correlation/R2 thresholds,
+#'   optional positivity thresholds, minimum AUC class support, selected scatter targets and
+#'   resolved colors.}
+#' }
+#' @examples
+#' \dontrun{
+#' Prediction_accuracy_QC <- qc_prediction_accuracy(Cell_recovery_QC, Pred_raw, xp_scaled, Selection_QC$Infinity_annotation)
+#' Prediction_accuracy_QC$Prediction_summary
+#' Prediction_accuracy_QC$Target_QC
+#' }
+qc_prediction_accuracy <- function(
+    Cell_recovery_QC,
+    Pred_raw,
+    xp_scaled,
+    Infinity_annotation,
+    exploratory_channel = "PE-A",
+    min_test_cells = 20L,
+    spearman_cutoff = 0.3,
+    r2_cutoff = 0,
+    positivity_thresholds = NULL,
+    min_auc_class_cells = 5L,
+    plot_targets = NULL,
+    colours = NULL,
+    verbose = TRUE
+) {
+    # Keep all dependencies local so a single source() call is sufficient.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Retrieve QC1 outputs
+    # --------------------------------------------------------
+    meta <- Cell_recovery_QC$Predicted_metadata
+    pred_idx <- Cell_recovery_QC$pred_idx
+    GROUP_ORDER <-
+        Cell_recovery_QC$Settings$expected_groups
+    event_col <-
+        Cell_recovery_QC$Settings$event_col
+    if (is.null(colours)) {
+        colours <- Cell_recovery_QC$Settings$colours
+    }
+    stopifnot(
+        length(GROUP_ORDER) > 0L,
+        !"All" %in% GROUP_ORDER,
+        all(GROUP_ORDER %in% names(colours)),
+        min_test_cells >= 3L,
+        spearman_cutoff >= -1,
+        spearman_cutoff <= 1,
+        min_auc_class_cells >= 1L
+    )
+    # --------------------------------------------------------
+    # 2. Prepare antibody annotation
+    # --------------------------------------------------------
+    annotation <- tibble::tibble(
+        Filename = rownames(Infinity_annotation),
+        Target = as.character(
+            Infinity_annotation$Infinity_target
+        ),
+        Isotype = as.character(
+            Infinity_annotation$Infinity_isotype
+        )
+    ) %>%
+        dplyr::mutate(
+            Type = dplyr::if_else(
+                Target == Isotype,
+                "Isotype",
+                "Antibody"
+            )
+        )
+    stopifnot(
+        nrow(annotation) > 0L,
+        !anyNA(annotation),
+        !anyDuplicated(annotation$Filename),
+        !anyDuplicated(annotation$Target),
+        all(annotation$Isotype %in% annotation$Target)
+    )
+    # --------------------------------------------------------
+    # 3. Validate prediction data and cell alignment
+    # --------------------------------------------------------
+    stopifnot(
+        all(
+            annotation$Filename %in%
+                colnames(Pred_raw)
+        ),
+        exploratory_channel %in%
+            colnames(xp_scaled),
+        event_col %in% colnames(xp_scaled),
+        event_col %in% colnames(Pred_raw),
+        nrow(Pred_raw) == nrow(meta),
+        nrow(Pred_raw) == length(pred_idx),
+        !anyDuplicated(pred_idx),
+        all(pred_idx >= 1L),
+        all(pred_idx <= nrow(xp_scaled)),
+        !anyNA(meta$Group),
+        all(meta$Group %in% GROUP_ORDER),
+        all(
+            meta$Merged_filename %in%
+                annotation$Filename
+        ),
+        all(meta$Testing),
+        !any(meta$Training),
+        all(meta$Predicted),
+        identical(
+            as.numeric(Pred_raw[, event_col]),
+            as.numeric(meta[[event_col]])
+        ),
+        identical(
+            as.numeric(
+                xp_scaled[pred_idx, event_col]
+            ),
+            as.numeric(meta[[event_col]])
+        )
+    )
+    measured_pe <- as.numeric(
+        xp_scaled[pred_idx, exploratory_channel]
+    )
+    # Confirm that the retained measured PE values
+    # agree with the transformed input matrix.
+    if (exploratory_channel %in% colnames(Pred_raw)) {
+        stopifnot(
+            isTRUE(all.equal(
+                as.numeric(
+                    Pred_raw[, exploratory_channel]
+                ),
+                measured_pe,
+                check.attributes = FALSE
+            ))
+        )
+    }
+    # --------------------------------------------------------
+    # 4. Optional antibody positivity thresholds
+    #
+    # Named numeric vector:
+    # names = merged FCS filenames
+    # values = thresholds on the model's logicle scale
+    # --------------------------------------------------------
+    if (!is.null(positivity_thresholds)) {
+        stopifnot(
+            is.numeric(positivity_thresholds),
+            !is.null(names(positivity_thresholds)),
+            !anyDuplicated(names(positivity_thresholds)),
+            all(is.finite(positivity_thresholds)),
+            all(
+                names(positivity_thresholds) %in%
+                    annotation$Filename
+            )
+        )
+    }
+    # --------------------------------------------------------
+    # 5. Internal prediction metrics function
+    # --------------------------------------------------------
+    calculate_metrics <- function(
+        measured,
+        predicted,
+        positivity_threshold = NA_real_
+    ) {
+        n_total <- length(measured)
+        keep <- is.finite(measured) &
+            is.finite(predicted)
+        measured <- measured[keep]
+        predicted <- predicted[keep]
+        n <- length(measured)
+        sd_measured <- if (n >= 2L) {
+            stats::sd(measured)
+        } else {
+            NA_real_
+        }
+        sd_predicted <- if (n >= 2L) {
+            stats::sd(predicted)
+        } else {
+            NA_real_
+        }
+        valid_measured <- n >= 3L &&
+            isTRUE(sd_measured > 0)
+        valid_correlation <- valid_measured &&
+            isTRUE(sd_predicted > 0)
+        residuals <- predicted - measured
+        Pearson <- if (valid_correlation) {
+            stats::cor(
+                measured,
+                predicted,
+                method = "pearson"
+            )
+        } else {
+            NA_real_
+        }
+        Spearman <- if (valid_correlation) {
+            stats::cor(
+                measured,
+                predicted,
+                method = "spearman"
+            )
+        } else {
+            NA_real_
+        }
+        R2 <- if (valid_measured) {
+            1 -
+                sum(residuals^2) /
+                sum((measured - mean(measured))^2)
+        } else {
+            NA_real_
+        }
+        RMSE <- if (n > 0L) {
+            sqrt(mean(residuals^2))
+        } else {
+            NA_real_
+        }
+        MAE <- if (n > 0L) {
+            mean(abs(residuals))
+        } else {
+            NA_real_
+        }
+        Bias <- if (n > 0L) {
+            mean(residuals)
+        } else {
+            NA_real_
+        }
+        SD_ratio <- if (valid_measured) {
+            sd_predicted / sd_measured
+        } else {
+            NA_real_
+        }
+        # ----------------------------------------------------
+        # Optional ROC AUC using the Mann-Whitney rank formula
+        # ----------------------------------------------------
+        AUC <- NA_real_
+        N_Positive <- NA_integer_
+        N_Negative <- NA_integer_
+        if (is.finite(positivity_threshold)) {
+            positive <- measured >
+                positivity_threshold
+            N_Positive <- sum(positive)
+            N_Negative <- sum(!positive)
+            if (
+                N_Positive >= min_auc_class_cells &&
+                N_Negative >= min_auc_class_cells
+            ) {
+                ranks <- rank(
+                    predicted,
+                    ties.method = "average"
+                )
+                AUC <- (
+                    sum(ranks[positive]) -
+                    N_Positive *
+                        (N_Positive + 1) / 2
+                ) / (
+                    N_Positive * N_Negative
+                )
+            }
+        }
+        tibble::tibble(
+            N_Test_total = n_total,
+            N_Test = n,
+            N_Nonfinite = n_total - n,
+            Pearson = Pearson,
+            Spearman = Spearman,
+            R2 = R2,
+            RMSE = RMSE,
+            MAE = MAE,
+            Bias = Bias,
+            SD_measured = sd_measured,
+            SD_predicted = sd_predicted,
+            SD_ratio = SD_ratio,
+            Positivity_threshold =
+                positivity_threshold,
+            N_Positive = N_Positive,
+            N_Negative = N_Negative,
+            AUC = AUC
+        )
+    }
+    # --------------------------------------------------------
+    # 6. Evaluate held-out predictions in each original well
+    # --------------------------------------------------------
+    well_indices <- split(
+        seq_len(nrow(meta)),
+        as.character(meta$Merged_filename)
+    )
+    Prediction_QC_list <- vector(
+        "list",
+        nrow(annotation)
+    )
+    Heldout_expression_list <- vector(
+        "list",
+        nrow(annotation)
+    )
+    for (i in seq_len(nrow(annotation))) {
+        filename <- annotation$Filename[i]
+        target <- annotation$Target[i]
+        isotype <- annotation$Isotype[i]
+        type <- annotation$Type[i]
+        own_idx <- well_indices[[filename]]
+        if (is.null(own_idx)) {
+            own_idx <- integer(0)
+        }
+        threshold <- NA_real_
+        if (
+            !is.null(positivity_thresholds) &&
+            filename %in% names(positivity_thresholds)
+        ) {
+            threshold <- unname(
+                positivity_thresholds[filename]
+            )
+        }
+        # Each cell is evaluated only against the exploratory
+        # antibody measured in its original physical well.
+        own_measured <- measured_pe[own_idx]
+        own_predicted <- as.numeric(
+            Pred_raw[own_idx, filename]
+        )
+        own_groups <- as.character(
+            meta$Group[own_idx]
+        )
+        # Store measured and predicted expression
+        # for marker-level diagnostic plots.
+        Heldout_expression_list[[i]] <-
+            tibble::tibble(
+                EventKey =
+                    meta[[event_col]][own_idx],
+                Filename = filename,
+                Target = target,
+                Isotype = isotype,
+                Type = type,
+                Group = own_groups,
+                Measured = own_measured,
+                Predicted = own_predicted
+            )
+        # Evaluate pooled and group-specific predictions.
+        Prediction_QC_list[[i]] <-
+            dplyr::bind_rows(
+                lapply(
+                    c("All", GROUP_ORDER),
+                    function(g) {
+                        idx <- if (g == "All") {
+                            seq_along(own_idx)
+                        } else {
+                            which(own_groups == g)
+                        }
+                        metrics <- calculate_metrics(
+                            measured =
+                                own_measured[idx],
+                            predicted =
+                                own_predicted[idx],
+                            positivity_threshold =
+                                threshold
+                        )
+                        dplyr::bind_cols(
+                            tibble::tibble(
+                                Filename = filename,
+                                Target = target,
+                                Isotype = isotype,
+                                Type = type,
+                                Group = g
+                            ),
+                            metrics
+                        )
+                    }
+                )
+            )
+    }
+    Heldout_expression <- dplyr::bind_rows(
+        Heldout_expression_list
+    )
+    stopifnot(
+        nrow(Heldout_expression) == nrow(meta),
+        !anyDuplicated(Heldout_expression$EventKey)
+    )
+    # --------------------------------------------------------
+    # 7. Assign prediction QC status
+    # --------------------------------------------------------
+    Prediction_QC <- dplyr::bind_rows(
+        Prediction_QC_list
+    ) %>%
+        dplyr::mutate(
+            QC_status = dplyr::case_when(
+                N_Test == 0L ~
+                    "No test cells",
+                N_Test < min_test_cells ~
+                    "Insufficient test cells",
+                !is.finite(Spearman) |
+                    !is.finite(R2) ~
+                    "Undefined metrics",
+                Spearman < spearman_cutoff ~
+                    "Low correlation",
+                R2 <= r2_cutoff ~
+                    "Low predictive accuracy",
+                TRUE ~ "Pass"
+            ),
+            QC_pass = QC_status == "Pass",
+            Sufficient_test_cells =
+                N_Test >= min_test_cells,
+            SD_compressed =
+                SD_ratio < 0.5,
+            AUC_status = dplyr::case_when(
+                is.na(Positivity_threshold) ~
+                    "Threshold not defined",
+                !is.finite(AUC) ~
+                    "Insufficient positive/negative cells",
+                TRUE ~ "Evaluated"
+            )
+        )
+    # --------------------------------------------------------
+    # 8. Summarize prediction performance
+    #
+    # Median metrics are calculated only for groups with
+    # sufficient held-out cells and finite metric values.
+    # --------------------------------------------------------
+    safe_median <- function(x) {
+        x <- x[is.finite(x)]
+        if (length(x)) {
+            median(x)
+        } else {
+            NA_real_
+        }
+    }
+    Prediction_summary <- Prediction_QC %>%
+        dplyr::group_by(
+            Type,
+            Group
+        ) %>%
+        dplyr::summarise(
+            N_Targets = dplyr::n(),
+            N_Sufficient_test_cells =
+                sum(Sufficient_test_cells),
+            N_Undefined_metrics = sum(
+                QC_status == "Undefined metrics"
+            ),
+            Median_test_cells =
+                median(N_Test),
+            Median_Pearson = safe_median(
+                Pearson[Sufficient_test_cells]
+            ),
+            Median_Spearman = safe_median(
+                Spearman[Sufficient_test_cells]
+            ),
+            Median_R2 = safe_median(
+                R2[Sufficient_test_cells]
+            ),
+            Median_RMSE = safe_median(
+                RMSE[Sufficient_test_cells]
+            ),
+            Median_MAE = safe_median(
+                MAE[Sufficient_test_cells]
+            ),
+            Median_Bias = safe_median(
+                Bias[Sufficient_test_cells]
+            ),
+            Median_SD_ratio = safe_median(
+                SD_ratio[Sufficient_test_cells]
+            ),
+            N_AUC_evaluated = sum(
+                is.finite(AUC)
+            ),
+            Median_AUC = safe_median(AUC),
+            N_QC_pass = sum(QC_pass),
+            Pass_pct = 100 * mean(QC_pass),
+            .groups = "drop"
+        )
+    QC_status_summary <- Prediction_QC %>%
+        dplyr::count(
+            Type,
+            Group,
+            QC_status,
+            name = "N_Targets"
+        )
+    # --------------------------------------------------------
+    # 9. Summarize validation support across groups
+    # --------------------------------------------------------
+    Target_QC <- Prediction_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::group_by(
+            Filename,
+            Target,
+            Isotype,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Groups = dplyr::n(),
+            N_Groups_pass = sum(QC_pass),
+            N_Groups_sufficient =
+                sum(Sufficient_test_cells),
+            Min_test_cells = min(N_Test),
+            Passing_groups = paste(
+                Group[QC_pass],
+                collapse = "; "
+            ),
+            Insufficient_groups = paste(
+                Group[!Sufficient_test_cells],
+                collapse = "; "
+            ),
+            All_groups_pass = all(QC_pass),
+            Any_group_pass = any(QC_pass),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Support_class = dplyr::case_when(
+                All_groups_pass ~
+                    "All groups",
+                Any_group_pass ~
+                    "Some groups",
+                N_Groups_sufficient < N_Groups ~
+                    "Insufficient validation",
+                TRUE ~
+                    "No groups passed"
+            )
+        )
+    # Wide table for subsequent QC integration.
+    Target_QC_wide <- Prediction_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Isotype,
+            Type,
+            Group,
+            N_Test,
+            Pearson,
+            Spearman,
+            R2,
+            RMSE,
+            MAE,
+            Bias,
+            SD_ratio,
+            AUC,
+            QC_status,
+            QC_pass
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Group,
+            values_from = c(
+                N_Test,
+                Pearson,
+                Spearman,
+                R2,
+                RMSE,
+                MAE,
+                Bias,
+                SD_ratio,
+                AUC,
+                QC_status,
+                QC_pass
+            )
+        ) %>%
+        dplyr::left_join(
+            Target_QC,
+            by = c(
+                "Filename",
+                "Target",
+                "Isotype",
+                "Type"
+            )
+        )
+    # --------------------------------------------------------
+    # 10. Plot 1: prediction accuracy distributions
+    # --------------------------------------------------------
+    Prediction_plot_data <- Prediction_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER,
+            Sufficient_test_cells
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Type = factor(
+                Type,
+                levels = c("Antibody", "Isotype")
+            )
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Pearson,
+                Spearman,
+                R2,
+                RMSE,
+                MAE,
+                Bias,
+                SD_ratio
+            ),
+            names_to = "Metric",
+            values_to = "Value"
+        ) %>%
+        dplyr::filter(
+            is.finite(Value)
+        ) %>%
+        dplyr::mutate(
+            Metric = factor(
+                Metric,
+                levels = c(
+                    "Pearson",
+                    "Spearman",
+                    "R2",
+                    "RMSE",
+                    "MAE",
+                    "Bias",
+                    "SD_ratio"
+                )
+            )
+        )
+    Metric_reference <- tibble::tibble(
+        Metric = factor(
+            c(
+                "Pearson",
+                "Spearman",
+                "R2",
+                "Bias",
+                "SD_ratio"
+            ),
+            levels = levels(
+                Prediction_plot_data$Metric
+            )
+        ),
+        Reference = c(
+            spearman_cutoff,
+            spearman_cutoff,
+            r2_cutoff,
+            0,
+            1
+        )
+    )
+    p_prediction_accuracy <- NULL
+    if (nrow(Prediction_plot_data) > 0L) {
+        p_prediction_accuracy <- ggplot2::ggplot(
+            Prediction_plot_data,
+            ggplot2::aes(
+                x = Group,
+                y = Value,
+                fill = Group
+            )
+        ) +
+            ggplot2::geom_hline(
+                data = Metric_reference,
+                ggplot2::aes(yintercept = Reference),
+                inherit.aes = FALSE,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6,
+                linewidth = 0.3
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                outlier.shape = NA,
+                fill = "white",
+                linewidth = 0.4
+            ) +
+            ggplot2::geom_jitter(
+                width = 0.12,
+                size = 0.7,
+                alpha = 0.4
+            ) +
+            ggplot2::facet_grid(
+                Metric ~ Type,
+                scales = "free_y"
+            ) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = NULL,
+                title = "InfinityFlow prediction accuracy",
+                subtitle = paste0(
+                    "Minimum held-out cells = ",
+                    min_test_cells
+                )
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 11. Plot 2: prediction accuracy by group
+        # Applicable when exactly two groups are defined.
+        # --------------------------------------------------------
+    }
+    Group_comparison <- NULL
+    p_group_comparison <- NULL
+    if (length(GROUP_ORDER) == 2L) {
+        g1 <- GROUP_ORDER[1]
+        g2 <- GROUP_ORDER[2]
+        Group_comparison <- Prediction_QC %>%
+            dplyr::filter(
+                Group %in% GROUP_ORDER
+            ) %>%
+            dplyr::select(
+                Filename,
+                Target,
+                Type,
+                Group,
+                N_Test,
+                Spearman,
+                R2,
+                QC_pass
+            ) %>%
+            tidyr::pivot_wider(
+                names_from = Group,
+                values_from = c(
+                    N_Test,
+                    Spearman,
+                    R2,
+                    QC_pass
+                )
+            )
+        Group_comparison$Spearman_group1 <-
+            Group_comparison[[
+                paste0("Spearman_", g1)
+            ]]
+        Group_comparison$Spearman_group2 <-
+            Group_comparison[[
+                paste0("Spearman_", g2)
+            ]]
+        Group_comparison$Min_test_cells <- pmin(
+            Group_comparison[[
+                paste0("N_Test_", g1)
+            ]],
+            Group_comparison[[
+                paste0("N_Test_", g2)
+            ]]
+        )
+        Group_comparison$Support <-
+            dplyr::if_else(
+                Group_comparison$Min_test_cells >=
+                    min_test_cells,
+                "Sufficient",
+                "Insufficient"
+            )
+        p_group_comparison <- ggplot2::ggplot(
+            Group_comparison,
+            ggplot2::aes(
+                x = Spearman_group1,
+                y = Spearman_group2
+            )
+        ) +
+            ggplot2::geom_abline(
+                slope = 1,
+                intercept = 0,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_vline(
+                xintercept = spearman_cutoff,
+                linetype = "dotted"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = spearman_cutoff,
+                linetype = "dotted"
+            ) +
+            ggplot2::geom_point(
+                ggplot2::aes(
+                    colour = Type,
+                    shape = Support
+                ),
+                size = 2.5,
+                alpha = 0.8,
+                na.rm = TRUE
+            ) +
+            ggplot2::scale_colour_manual(
+                values = c(
+                    Antibody = "#8C96C6",
+                    Isotype = "#69A9A4"
+                )
+            ) +
+            ggplot2::scale_shape_manual(
+                values = c(
+                    Sufficient = 16,
+                    Insufficient = 1
+                )
+            ) +
+            ggplot2::coord_equal(
+                xlim = c(-1, 1),
+                ylim = c(-1, 1)
+            ) +
+            ggplot2::labs(
+                x = paste0(
+                    g1,
+                    " Spearman correlation"
+                ),
+                y = paste0(
+                    g2,
+                    " Spearman correlation"
+                ),
+                title = "Group-specific prediction accuracy",
+                shape = "Test-cell support"
+            ) +
+            theme_cell()
+    }
+    # --------------------------------------------------------
+    # 12. Plot 3: QC outcomes
+    # --------------------------------------------------------
+    STATUS_COLORS <- c(
+        "Pass" =
+            "#69A9A4",
+        "Low correlation" =
+            "#D87A91",
+        "Low predictive accuracy" =
+            "#D5A54E",
+        "Undefined metrics" =
+            "#8C96C6",
+        "Insufficient test cells" =
+            "#D5D8DB",
+        "No test cells" =
+            "#777777"
+    )
+    Status_plot_data <- QC_status_summary %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            QC_status = factor(
+                QC_status,
+                levels = rev(names(STATUS_COLORS))
+            )
+        )
+    p_qc_status <- ggplot2::ggplot(
+        Status_plot_data,
+        ggplot2::aes(
+            x = Group,
+            y = N_Targets,
+            fill = QC_status
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.65
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = N_Targets),
+            position = ggplot2::position_stack(
+                vjust = 0.5
+            ),
+            size = 3
+        ) +
+        ggplot2::facet_wrap(
+            ~ Type,
+            scales = "free_y"
+        ) +
+        ggplot2::scale_fill_manual(
+            values = STATUS_COLORS
+        ) +
+        ggplot2::scale_y_continuous(
+            expand = ggplot2::expansion(
+                mult = c(0, 0.05)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of targets",
+            title = "Prediction QC outcomes"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "bottom"
+        )
+    # --------------------------------------------------------
+    # 13. Plot 4: measured versus predicted expression
+    #
+    # If targets are not provided, automatically show:
+    # - best-predicted antibody
+    # - worst-predicted antibody
+    # - best-predicted isotype
+    #
+    # Based on pooled Spearman correlation.
+    # --------------------------------------------------------
+    if (is.null(plot_targets)) {
+        candidates <- Prediction_QC %>%
+            dplyr::filter(
+                Group == "All",
+                Sufficient_test_cells,
+                is.finite(Spearman)
+            )
+        ab_candidates <- candidates %>%
+            dplyr::filter(
+                Type == "Antibody"
+            ) %>%
+            dplyr::arrange(
+                dplyr::desc(Spearman)
+            )
+        iso_candidates <- candidates %>%
+            dplyr::filter(
+                Type == "Isotype"
+            ) %>%
+            dplyr::arrange(
+                dplyr::desc(Spearman)
+            )
+        plot_targets <- unique(c(
+            head(ab_candidates$Target, 1),
+            tail(ab_candidates$Target, 1),
+            head(iso_candidates$Target, 1)
+        ))
+    }
+    unknown_targets <- setdiff(
+        plot_targets,
+        annotation$Target
+    )
+    if (length(unknown_targets)) {
+        stop(
+            "Unknown plot targets: ",
+            paste(unknown_targets, collapse = ", ")
+        )
+    }
+    Scatter_plot_data <- Heldout_expression %>%
+        dplyr::filter(
+            Target %in% plot_targets,
+            is.finite(Measured),
+            is.finite(Predicted)
+        ) %>%
+        dplyr::mutate(
+            Target = factor(
+                Target,
+                levels = plot_targets
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    Scatter_metrics <- Prediction_QC %>%
+        dplyr::filter(
+            Target %in% plot_targets,
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::mutate(
+            Target = factor(
+                Target,
+                levels = plot_targets
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Label = paste0(
+                "n = ", N_Test,
+                "\nSpearman = ",
+                sprintf("%.2f", Spearman),
+                "\nR2 = ",
+                sprintf("%.2f", R2)
+            )
+        )
+    p_measured_vs_predicted <- NULL
+    if (nrow(Scatter_plot_data) > 0L) {
+        p_measured_vs_predicted <- ggplot2::ggplot(
+            Scatter_plot_data,
+            ggplot2::aes(
+                x = Measured,
+                y = Predicted
+            )
+        ) +
+            ggplot2::geom_abline(
+                slope = 1,
+                intercept = 0,
+                colour = "#777777",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_point(
+                ggplot2::aes(colour = Group),
+                size = 0.9,
+                alpha = 0.4
+            ) +
+            ggplot2::geom_text(
+                data = Scatter_metrics,
+                ggplot2::aes(
+                    x = -Inf,
+                    y = Inf,
+                    label = Label
+                ),
+                inherit.aes = FALSE,
+                hjust = -0.1,
+                vjust = 1.2,
+                size = 3
+            ) +
+            ggplot2::facet_grid(
+                Group ~ Target,
+                scales = "fixed"
+            ) +
+            ggplot2::scale_colour_manual(
+                values = colours
+            ) +
+            ggplot2::coord_equal() +
+            ggplot2::labs(
+                x = "Measured PE expression",
+                y = "Predicted PE expression",
+                title = "Held-out prediction validation",
+                subtitle = "Well-specific logicle scale"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+    }
+    # --------------------------------------------------------
+    # 14. Plot 5: prediction variance preservation
+    # --------------------------------------------------------
+    p_variance_preservation <- NULL
+    has_variance_data <- any(
+        Prediction_QC$Group %in% GROUP_ORDER &
+        Prediction_QC$Sufficient_test_cells & is.finite(Prediction_QC$SD_ratio)
+    )
+    if (has_variance_data) {
+        p_variance_preservation <- Prediction_QC %>%
+            dplyr::filter(
+                Group %in% GROUP_ORDER,
+                Sufficient_test_cells,
+                is.finite(SD_ratio)
+            ) %>%
+            dplyr::mutate(
+                Group = factor(
+                    Group,
+                    levels = GROUP_ORDER
+                )
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Group,
+                    y = SD_ratio,
+                    fill = Group
+                )
+            ) +
+            ggplot2::geom_hline(
+                yintercept = 1,
+                linetype = "dashed",
+                colour = "#777777"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = 0.5,
+                linetype = "dotted",
+                colour = "#D87A91"
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6,
+                linewidth = 0.3
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                outlier.shape = NA,
+                fill = "white"
+            ) +
+            ggplot2::geom_jitter(
+                width = 0.12,
+                size = 0.8,
+                alpha = 0.4
+            ) +
+            ggplot2::facet_wrap(
+                ~ Type
+            ) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::expand_limits(y = 0) +
+            ggplot2::labs(
+                x = NULL,
+                y = "Predicted SD / measured SD",
+                title = "Preservation of expression variability"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 15. Print QC summary
+        # --------------------------------------------------------
+    }
+    if (verbose) {
+        cat("\n")
+        cat("========================================\n")
+        cat("QC2. InfinityFlow prediction accuracy\n")
+        cat("========================================\n\n")
+        cat(
+            "Exploratory antibodies:",
+            sum(annotation$Type == "Antibody"),
+            "\n"
+        )
+        cat(
+            "Isotype controls:",
+            sum(annotation$Type == "Isotype"),
+            "\n"
+        )
+        cat(
+            "Held-out cells:",
+            nrow(Heldout_expression),
+            "\n\n"
+        )
+        print(
+            as.data.frame(Prediction_summary),
+            row.names = FALSE
+        )
+        cat("\nQC status summary:\n")
+        print(
+            QC_status_summary,
+            n = Inf
+        )
+        cat("\nGroup-specific validation support:\n")
+        print(
+            Target_QC %>%
+                dplyr::count(
+                    Type,
+                    Support_class
+                ),
+            n = Inf
+        )
+        cat("\n========================================\n")
+    }
+    # --------------------------------------------------------
+    # 16. Return QC2 outputs
+    # --------------------------------------------------------
+    return(list(
+        Prediction_QC =
+            Prediction_QC,
+        Prediction_summary =
+            Prediction_summary,
+        QC_status_summary =
+            QC_status_summary,
+        Target_QC =
+            Target_QC,
+        Target_QC_wide =
+            Target_QC_wide,
+        Group_comparison =
+            Group_comparison,
+        Heldout_expression =
+            Heldout_expression,
+        Insufficient_test_cells =
+            Prediction_QC %>%
+                dplyr::filter(
+                    !Sufficient_test_cells
+                ),
+        Failed_predictions =
+            Prediction_QC %>%
+                dplyr::filter(
+                    Sufficient_test_cells,
+                    !QC_pass
+                ),
+        Passed_predictions =
+            Prediction_QC %>%
+                dplyr::filter(QC_pass),
+        Isotype_prediction_QC =
+            Prediction_QC %>%
+                dplyr::filter(
+                    Type == "Isotype"
+                ),
+        Antibody_prediction_QC =
+            Prediction_QC %>%
+                dplyr::filter(
+                    Type == "Antibody"
+                ),
+        plots = list(
+            Prediction_accuracy =
+                p_prediction_accuracy,
+            Group_comparison =
+                p_group_comparison,
+            QC_status =
+                p_qc_status,
+            Measured_vs_predicted =
+                p_measured_vs_predicted,
+            Variance_preservation =
+                p_variance_preservation
+        ),
+        Settings = list(
+            expected_groups =
+                GROUP_ORDER,
+            exploratory_channel =
+                exploratory_channel,
+            min_test_cells =
+                min_test_cells,
+            spearman_cutoff =
+                spearman_cutoff,
+            r2_cutoff =
+                r2_cutoff,
+            positivity_thresholds =
+                positivity_thresholds,
+            min_auc_class_cells =
+                min_auc_class_cells,
+            plot_targets =
+                plot_targets,
+            colours =
+                colours
+        )
+    ))
+}
+
+
+# ============================================================
+# Plot prediction accuracy for selected targets
+# ============================================================
+
+#' Plot prediction accuracy for selected targets
+#'
+#' @description Requires dplyr and ggplot2; uses theme_cell(). Selects finite held-out
+#'   measured/predicted pairs, preserves the requested target order and recovery group order,
+#'   and facets groups by targets. Labels show finite pair count, Pearson, Spearman, predictive
+#'   R2 and SD ratio from the QC result. Uses equal coordinate scales and a dashed identity
+#'   line. Returns a plot without saving or altering QC results.
+#' @param Prediction_accuracy_QC List returned by qc_prediction_accuracy(), containing
+#'   Heldout_expression, Prediction_QC and Settings with expected_groups and colors.
+#' @param targets Character vector of known biological Target names (not merged filenames), in
+#'   desired facet order. Includes antibody or control targets. Unknown names cause an error.
+#' @param point_size Numeric scalar; default 1. Size of held-out scatter points.
+#' @param point_alpha Numeric scalar from 0 to 1; default 0.5. Point transparency.
+#' @param colours NULL (default) uses prediction-QC Settings$colours; otherwise a named vector
+#'   of colors for the expected groups.
+#' @return A ggplot object with target/group facets, measured/predicted PE-expression points and
+#'   per-facet QC statistics. No file is written.
+#' @examples
+#' \dontrun{
+#' p <- plot_prediction_targets(Prediction_accuracy_QC, targets = c("CD3"), point_size = 0.8, point_alpha = 0.4)
+#' print(p)
+#' }
+plot_prediction_targets <- function(
+    Prediction_accuracy_QC, targets, point_size = 1, point_alpha = 0.5, colours = NULL
+) {
+    # Keep all dependencies local so a single source() call is sufficient.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    if (is.null(colours)) colours <- Prediction_accuracy_QC$Settings$colours
+    groups <- Prediction_accuracy_QC$Settings$expected_groups
+    available_targets <- unique(Prediction_accuracy_QC$Prediction_QC$Target)
+    unknown_targets <- setdiff(targets, available_targets)
+    if (length(unknown_targets)) stop("Unknown targets: ", paste(unknown_targets, collapse = ", "))
+    plot_data <- Prediction_accuracy_QC$Heldout_expression %>%
+        dplyr::filter(Target %in% targets, is.finite(Measured), is.finite(Predicted)) %>%
+        dplyr::mutate(Target = factor(Target, levels = targets), Group = factor(Group, levels = groups))
+    stat_data <- Prediction_accuracy_QC$Prediction_QC %>%
+        dplyr::filter(Target %in% targets, Group %in% groups) %>%
+        dplyr::mutate(
+            Target = factor(Target, levels = targets), Group = factor(Group, levels = groups),
+            Label = paste0("n = ", N_Test,
+                "\nPearson = ", sprintf("%.2f", Pearson),
+                "\nSpearman = ", sprintf("%.2f", Spearman),
+                "\nR2 = ", sprintf("%.2f", R2),
+                "\nSD ratio = ", sprintf("%.2f", SD_ratio))
+        )
+    ggplot2::ggplot(plot_data, ggplot2::aes(x = Measured, y = Predicted)) +
+        ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "#999999") +
+        ggplot2::geom_point(ggplot2::aes(colour = Group), size = point_size, alpha = point_alpha) +
+        ggplot2::geom_text(data = stat_data, ggplot2::aes(x = -Inf, y = Inf, label = Label),
+            inherit.aes = FALSE, hjust = -0.1, vjust = 1.2, size = 3) +
+        ggplot2::facet_grid(Group ~ Target) + ggplot2::scale_colour_manual(values = colours) +
+        ggplot2::coord_equal() + ggplot2::labs(x = "Measured PE expression", y = "Predicted PE expression",
+            title = "Held-out antibody prediction accuracy") +
+        theme_cell() + ggplot2::theme(legend.position = "none")
 }
