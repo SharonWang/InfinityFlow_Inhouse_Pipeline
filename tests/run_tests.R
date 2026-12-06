@@ -7,6 +7,7 @@ withCallingHandlers(source("InfinityFlow_Inhouse_Pipeline.R"), warning = functio
 })
 stopifnot(length(source_warnings) == 0L)
 source("tests/test_extended_qc.R")
+source("tests/test_final_qc.R")
 stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
@@ -106,7 +107,8 @@ run_tests <- function() {
     })
     stopifnot(all(vapply(c("theme_cell", "get_well_annotation", "get_fcs_metadata",
         "get_fcs_data", "get_fcs_qc", "annotate_fcs_metadata", "qc_cell_number",
-        "qc_missing_antibodies", "qc_isotype_availability", "qc_fluorescence"),
+        "qc_missing_antibodies", "qc_isotype_availability", "qc_fluorescence",
+        "qc_plate_layout", "qc_antibody_selection"),
         function(name) is.function(env[[name]]), logical(1))),
         is.list(env$cell_qc_palettes))
     # Check each function's own Roxygen block against its formal parameters.

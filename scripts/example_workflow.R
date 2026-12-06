@@ -49,3 +49,14 @@ print(Fluorescence_QC$plots$All_channels)
 
 # Metadata-only alternative (no within-well cellular correlations):
 # Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC, exploratory_channel = "PE-A")
+
+# QC5: inspect spatial patterns and preliminary eligibility.
+Plate_QC <- qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)
+print(Plate_QC$plots$Plate_eligibility)
+# QC6: select antibody wells and required controls; prepare future merge inputs.
+Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation,
+    Fluorescence_QC = Fluorescence_QC)
+Selection_QC$Selection_summary
+Selection_QC$Infinity_annotation
+Selection_QC$Merge_manifest
+# No FCS files are merged or written by QC6.

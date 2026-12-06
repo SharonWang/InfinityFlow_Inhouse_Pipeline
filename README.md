@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes ten functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes twelve functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -41,6 +41,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_missing_antibodies(Cell_QC)` — QC2: antibody and marker availability; see the [function guide](FUNCTIONS.md#qc-missing-antibodies) for inputs, reports and plots.
 - `qc_isotype_availability(Cell_QC, Well_annotation)` — QC3: matched-isotype availability and retention; see the [function guide](FUNCTIONS.md#qc-isotype-availability) for inputs, reports and plots.
 - `qc_fluorescence(Cell_QC, Isotype_QC, FCS_data)` — QC4: fluorescence background and isotype adjustment; see the [function guide](FUNCTIONS.md#qc-fluorescence) for inputs, reports and plots.
+- `qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)` — QC5: returns plate maps, spatial QC tables and preliminary eligibility.
+- `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, required controls, InfinityFlow annotations and a merge manifest.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -69,6 +71,17 @@ Isotype_QC <- qc_isotype_availability(Cell_QC, Well_annotation)
 Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC,
     FCS_data = FCS_data, exploratory_channel = "PE-A")
 print(Fluorescence_QC$plots$All_channels)
+
+# QC5: inspect spatial patterns and preliminary eligibility.
+Plate_QC <- qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)
+print(Plate_QC$plots$Plate_eligibility)
+# QC6: select antibody wells and required controls; prepare future merge inputs.
+Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation,
+    Fluorescence_QC = Fluorescence_QC)
+Selection_QC$Selection_summary
+Selection_QC$Infinity_annotation
+Selection_QC$Merge_manifest
+# No FCS files are merged or written by QC6.
 ```
 
 - [Individual function calls and output details](FUNCTIONS.md).
@@ -76,6 +89,9 @@ print(Fluorescence_QC$plots$All_channels)
 - QC2 checks availability even for low-cell wells; QC3 applies antibody and isotype count thresholds.
 - QC4 requires at least two channels. Supply `FCS_data` for pooled-cell medians and cellular blank-well correlations; omit it for descriptive median-of-file-medians summaries.
 - Fluorescence correlations are descriptive background associations; adjusted signals do not change the original events.
+- QC5 visualizes preliminary eligibility; QC6 applies final thresholds and manual well exclusions.
+- QC6 retains separate antibody clones, includes only required passing controls, and excludes blanks.
+- QC6 fluorescence flags are descriptive; they do not filter selection. No FCS merging or InfinityFlow analysis is performed.
 - Supply expected groups explicitly to detect groups absent from all files.
 - Export names must follow `export_Plate_RowIndex_ColIndex_WellIndex_Sample.fcs`; plate IDs must match the layout.
 - Multiple exports per well/group are summed; confirm that exported populations do not overlap.
@@ -84,7 +100,7 @@ print(Fluorescence_QC$plots$All_channels)
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all ten documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all twelve documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

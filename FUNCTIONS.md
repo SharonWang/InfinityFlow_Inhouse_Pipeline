@@ -21,6 +21,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - [qc_missing_antibodies()](#qc-missing-antibodies) — QC2: antibody and marker availability.
 - [qc_isotype_availability()](#qc-isotype-availability) — QC3: matched-isotype availability and retention.
 - [qc_fluorescence()](#qc-fluorescence) — QC4: fluorescence background and isotype adjustment.
+- [qc_plate_layout()](#qc-plate-layout) — QC5: plate-layout quality control.
+- [qc_antibody_selection()](#qc-antibody-selection) — QC6: final antibody selection and merge preparation.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -288,6 +290,101 @@ Fluorescence_QC$Background_associated_channels
 print(Fluorescence_QC$plots$All_channels)
 ```
 
+## qc-plate-layout
+
+- **Function:** `qc_plate_layout()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, ggplot2 and stringr. Joins QC1--QC4 into well/group and per-well plate tables. Uses letter-number wells such as A01, preserves their physical positions and validates unique plate coordinates. Cell and fluorescence scales are shared across displayed facets; cell-count colors use log1p. Preliminary eligibility inherits QC3 across all expected groups, while adjusted fluorescence masking is group-specific. This is a descriptive QC view, not final QC6 selection; plate filtering affects this view only. No files are written and input objects are unchanged.
+- **Inputs:**
+  - `Cell_number_QC`: List from qc_cell_number(), including complete Well_group_counts and Settings$expected_groups.
+  - `Missing_antibody_QC`: List from qc_missing_antibodies(), including Antibody_coverage for all expected antibody wells.
+  - `Isotype_QC`: List from qc_isotype_availability(), including Antibody_isotype_QC, Isotype_overview and effective thresholds. Expected groups must match QC1.
+  - `Fluorescence_QC`: List from qc_fluorescence(), including Well_expression, Isotype_adjusted_expression and Settings. Expected groups must match QC1.
+  - `plates`: NULL (default) selects all plates in sorted order; otherwise a nonempty character vector of existing plate IDs in desired display order.
+  - `show_marker`: Logical scalar; default TRUE. Include shortened marker names in tile labels.
+  - `show_values`: Logical scalar; default TRUE. Include counts or fluorescence values where applicable. Set both label flags FALSE for unlabeled tiles.
+  - `marker_max_chars`: Integer scalar at least 4; default 12. Maximum displayed marker-label width including truncation ellipsis. Original annotations are preserved.
+  - `label_size`: Positive numeric scalar; default 2.5. ggplot2 tile-label text size.
+  - `tile_linewidth`: Nonnegative numeric scalar; default 0.5. Tile border linewidth.
+  - `adjusted_only_pass`: Logical scalar; default TRUE. Mask adjusted fluorescence unless the antibody/isotype pair passes group-specific cell thresholds and has finite adjusted signal. FALSE also displays available low-cell pairs.
+  - `heatmap_colours`: Character vector of at least two colors for sequential heatmaps. Default eight-color pale blue to purple gradient; saved as cell_qc_palettes$plate_heatmap. Diverging adjusted-expression colors are separate.
+  - `verbose`: Logical scalar; default TRUE. Print overall, plate and preliminary-eligibility summaries.
+- **Outputs:**
+  - `Overall_summary`: One-row counts of displayed plates, groups, well types, missing wells, preliminary eligible wells and total usable cells.
+  - `Plate_summary`: Per-plate/type expected, observed, missing, all-group-pass and preliminary-eligible counts with cell summaries.
+  - `Plate_group_summary`: Per-plate/group/type counts of missing, empty, technically failed, low-cell and passing wells plus cell summaries.
+  - `Eligibility_summary`: Counts by plate, well type and Preliminary_status.
+  - `Plate_group_QC`: Complete displayed well/group table with Row/Column coordinates, marker labels, group QC, exploratory fluorescence (PE_* columns), isotype adjustment and preliminary eligibility.
+  - `Plate_well_QC`: Per-well count summaries, coverage, antibody/control QC, required-isotype flags and Preliminary_status/eligible.
+  - `Problematic_wells`: Nonblank wells failing preliminary eligibility, excluding passing controls that are not required.
+  - `Problematic_groups`: Well/group combinations failing current group-specific cell QC.
+  - `Eligible_wells`: Wells preliminarily eligible under QC3, including required passing isotypes.
+  - `plots`: Named ggplot list: Plate_annotation, Plate_cell_counts, Plate_group_QC, Plate_PE_fluorescence, Plate_adjusted_expression, Plate_coverage and Plate_eligibility.
+  - `Settings`: Displayed plates, expected groups, inherited antibody/isotype thresholds, exploratory channel/cofactor, label flags/size/width, adjusted_only_pass and sequential heatmap colors.
+
+```r
+Plate_QC <- qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)
+Plate_QC$Problematic_wells
+print(Plate_QC$plots$Plate_eligibility)
+```
+
+## qc-antibody-selection
+
+- **Function:** `qc_antibody_selection()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, purrr, ggplot2 and stringr. Re-evaluates antibody/control counts under current thresholds and manual exclusions. Antibodies require an exact valid control and passing counts in every group; retain only the passing isotypes required by selected antibodies. Blank wells are excluded. Duplicate markers and different clones remain separate physical targets. Uses technically usable original exports and validates selected event totals against QC1. Sensitivity analysis varies both thresholds while keeping manual exclusions and the effective total-cell minimum fixed. Empty selection returns empty preparation tables with a warning. Outputs plan future merged filenames; this function does not merge, write FCS files, split cells or run InfinityFlow. No input objects are modified.
+- **Inputs:**
+  - `Cell_number_QC`: List from qc_cell_number(), with complete Well_group_counts, File_QC (File_usable, FileID, WellID, Group and N_Events), and Settings. All wells/groups must agree with Well_annotation.
+  - `Isotype_QC`: List from qc_isotype_availability(), including Antibody_isotype_QC, Isotype_overview and Settings. Exact antibody/control mapping must agree with current Well_annotation.
+  - `Well_annotation`: Data.frame containing unique nonmissing WellID, Infinity_target and Filename plus Plate, Well, Marker, Clone, Type, Isotype, Isotype_WellID and Infinity_isotype. Filenames must be unique basename-only .fcs names for planned merged files.
+  - `Fluorescence_QC`: NULL (default), or the list from qc_fluorescence() with matching expected groups. Adds fluorescence completeness, above/below-isotype and optional two-group direction flags; these are descriptive and do not change selection.
+  - `min_cells`: NULL (default) inherits QC3; otherwise a positive integer scalar giving minimum usable antibody events in every expected group.
+  - `min_isotype_cells`: NULL (default) inherits QC3; otherwise a positive integer scalar giving minimum usable control events in every expected group.
+  - `min_total_cells`: Nonnegative integer scalar; default 0. Requested minimum total usable events per nonblank well across groups. Effective minimum is max(2, min_total_cells), including isotype controls, to retain at least two events for later splitting; this function does not perform a split.
+  - `cell_cutoffs`: Nonempty numeric vector of positive integer antibody thresholds for sensitivity analysis; default c(10, 20, 30, 40, 50, 75, 100, 150, 200). The configured min_cells is included.
+  - `isotype_cutoffs`: Nonempty numeric vector of positive integer isotype thresholds; default c(10, 20, 30, 40, 50, 75, 100, 150, 200). The configured min_isotype_cells is included.
+  - `exclude_well_ids`: NULL (default), or character vector of physical WellIDs to exclude. Unknown IDs cause an error. Excluding an isotype control also removes antibodies depending on it.
+  - `heatmap_colours`: Character vector of colors for the joint-cutoff heatmap. Default eight-color pale blue to purple gradient, also saved as cell_qc_palettes$plate_heatmap.
+  - `verbose`: Logical scalar; default TRUE. Print selection counts, exclusions, required controls, group cell totals and annotation preview.
+- **Outputs:**
+  - `Selection_summary`: One-row thresholds, selected/excluded antibody and marker counts, required isotypes, planned merged files, selected original files/events and retention percentage.
+  - `Well_selection_QC`: All expected wells with manual exclusions, own/control QC, exact matches, selected flags, Selection_status and optional descriptive fluorescence fields.
+  - `Exclusion_summary`: Excluded antibody counts by selection reason.
+  - `Outcome_summary`: Antibody outcome counts in plotting order.
+  - `Plate_summary`: Per-plate/type expected, own-QC-pass, selected/excluded and selected-event totals.
+  - `Group_summary`: Selected original-file/well/event counts by biological group and selected well type.
+  - `Cutoff_summary`: Antibody-threshold sensitivity with the isotype threshold fixed.
+  - `Isotype_cutoff_summary`: Isotype-threshold sensitivity with the antibody threshold fixed.
+  - `Joint_cutoff_summary`: All antibody/isotype threshold combinations with expected/pass/selected/lost counts, required controls, planned files, events and retention.
+  - `Selected_antibodies`: Selected antibody well rows, ordered by plate and well.
+  - `Selected_isotypes`: Required selected isotype control rows, ordered by plate and well.
+  - `Excluded_antibodies`: Unselected antibodies with reasons.
+  - `Excluded_isotypes`: Unselected controls, including passing but unneeded controls.
+  - `Antibodies_lost_due_to_isotype`: Own-QC-pass antibodies excluded because exact control requirements fail.
+  - `Isotype_selection`: Per-control selection status and counts of associated, cell-pass, lost and selected antibodies.
+  - `Isotype_impact`: Per-exact-control antibody association and retention counts.
+  - `Marker_selection`: Coverage by normalized biological marker name, with selected clones, targets and wells; does not deduplicate selected physical wells.
+  - `Marker_summary`: Counts of fully retained, partially retained and unretained markers.
+  - `Selected_markers`: Biological marker summaries with at least one selected antibody.
+  - `Excluded_markers`: Biological marker summaries with no selected antibody.
+  - `Selected_well_annotation`: Selected antibody and required-control rows with planned merged filenames and target mappings.
+  - `FCS_metadata_selected`: Technically usable original file rows for selected wells with Merged_filename and preserved FileID.
+  - `Infinity_annotation`: Two-column data.frame (Infinity_target, Infinity_isotype), with planned merged .fcs filenames as row names. Includes required self-referencing isotypes; every isotype target is present among selected targets.
+  - `targets`: Character vector of selected Infinity targets named by planned merged filenames, in Infinity_annotation row order.
+  - `isotypes`: Character vector of matched/control isotype target IDs with the same filenames and order as targets.
+  - `Merge_manifest`: Selected original-file identifiers, available paths/annotations, groups, event counts and destination Merged_filename. This describes intended merges only.
+  - `Merged_file_summary`: Per-planned-file original-file count, biological group count, event total, marker/control annotations and minimum group count.
+  - `Event_count_validation`: Selected well/group QC1 usable counts compared with counts summed from selected original files; Counts_match is validated TRUE.
+  - `plots`: Named ggplot list: Antibody_cutoff, Isotype_cutoff, Joint_cutoff, Antibody_outcomes, Selection_steps, Marker_selection and Final_plate_selection.
+  - `Settings`: Expected groups/group columns, effective antibody/isotype thresholds, requested/effective total-cell minima, cutoff vectors, exclusions and heatmap colors.
+
+```r
+Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation, Fluorescence_QC = Fluorescence_QC)
+Selection_QC$Selection_summary
+Selection_QC$Infinity_annotation
+Selection_QC$Merge_manifest
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -313,6 +410,8 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - QC3 palettes: `isotype_status`, `isotype_impact`, `isotype_cutoff`.
 - QC4 scales: `background_correlation` (low/mid/high/missing anchors) and `adjustment_direction`.
 - Inspect named values with `cell_qc_palettes$antibody_availability`, for example.
+- QC5 palettes: `plate_type`, `plate_status`, `plate_coverage`; sequential gradient: `plate_heatmap`.
+- QC6 palettes: `selection_status`, `selection_cutoff`, `selection_steps`, `marker_selection`.
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.
