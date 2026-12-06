@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes twenty-two functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes twenty-four functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -53,6 +53,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_group_difference(...)` — post-InfinityFlow QC4: compares measured and predicted tissue effects before/after isotype correction.
 - `plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)` — ranks preliminary supported candidates per enriched group.
 - `qc_backbone_robustness(...)` — post-InfinityFlow QC5: compares full/screened models on shared held-out cells and returns robustness classes and feature sets.
+- `limma_protein_pairwise(...)` — limma group contrasts with optional biological-sample aggregation and pairing.
+- `plot_DE_heatmap(...)` — direction-organized group-mean expression heatmaps.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -183,11 +185,27 @@ Backbone_robustness_QC <- qc_backbone_robustness(Cell_recovery_QC,
 Backbone_robustness_QC$Feature_sets$Conservative
 ```
 
+## Differential protein expression
+
+- [Complete limma and protein heatmap example](scripts/example_differential_expression.R).
+- Additional dependencies: `SeuratObject` (v5 for DE LayerData), `limma`, `statmod`, `Matrix`, `ComplexHeatmap`, `circlize`, `RColorBrewer`.
+- Prefer biological-sample analysis with `sample_col`; cell-level mode is exploratory and does not account for biological replication.
+- Paired analysis retains complete sample pairs. Positive expression differences mean `group2 - group1`.
+- For imputed proteins, specify `gene_col = "Protein"`, `logfc_col = "Expression_difference"`, `assay = "imputed"`, `mean_expression = "as_is"` in the heatmap.
+- Supply matching filtered cells to both functions. Heatmap group means are cell-weighted, while sample-level DE uses equally weighted sample means.
+
+```r
+DE <- limma_protein_pairwise(protein_object, sample_col = "Donor", paired = TRUE)
+Heatmap_result <- plot_DE_heatmap(DE, protein_object, "Tissue", c("SI", "Colon"),
+    gene_col = "Protein", logfc_col = "Expression_difference", assay = "imputed",
+    mean_expression = "as_is")
+```
+
 ## Organization
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all twenty-two documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all twenty-four documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

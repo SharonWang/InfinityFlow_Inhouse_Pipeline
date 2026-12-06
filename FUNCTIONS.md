@@ -34,6 +34,9 @@ source("InfinityFlow_Inhouse_Pipeline.R")
   - [qc_group_difference()](#qc-group-difference) — Post-InfinityFlow QC4: tissue-difference concordance.
   - [plot_tissue_signature_candidates()](#plot-tissue-signature-candidates) — Plot preliminary tissue-associated protein signatures.
   - [qc_backbone_robustness()](#qc-backbone-robustness) — Post-InfinityFlow QC5: full/screened backbone robustness.
+- **Downstream differential expression:**
+  - [limma_protein_pairwise()](#limma-protein-pairwise) — sample/cell-level limma contrasts.
+  - [plot_DE_heatmap()](#plot-de-heatmap) — filtered group-mean heatmaps.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -764,6 +767,86 @@ Backbone_robustness_QC$Target_QC
 Backbone_robustness_QC$Feature_sets$Conservative
 ```
 
+## limma-protein-pairwise
+
+- **Function:** `limma_protein_pairwise()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires limma, SeuratObject and dplyr (plus statmod for robust moderation). Fits group2-minus-group1 contrasts with limma empirical Bayes and BH correction. Removes constant or invalid proteins and checks design rank and residual degrees of freedom. Biological-sample mode averages cells within sample/group; paired mode includes only complete pairs. Cell-level P values do not account for biological replication. Fitted expression differences reflect the assay scale, not an assumed fold-change. No transformations or model imputation are performed.
+- **Inputs:**
+  - `obj`: Seurat object containing the selected assay and aligned cell metadata. Required.
+  - `assay`: Character assay name. For imputed protein data, use imputed. Default: imputed.
+  - `group_col`: Character cell-metadata column defining the comparison or heatmap groups. Default: Tissue.
+  - `group1`: Character first group; the fitted contrast is group2 minus group1. Default: SI.
+  - `group2`: Character second group, distinct from group1; positive differences indicate this group is higher. Default: Colon.
+  - `features`: NULL uses assay VariableFeatures, falling back to all rows; otherwise character protein names intersected with available features. Default: NULL.
+  - `subset`: NULL or a logical expression evaluated in cell metadata, with caller-environment fallback. Missing logical entries are excluded; vector length must match cells. Default: NULL.
+  - `sample_col`: NULL fits cells as analysis units (exploratory). Otherwise a metadata column identifying independent biological samples; expression is averaged per sample/group before fitting. Default: NULL.
+  - `paired`: Logical. Requires sample_col; retains only samples represented in both groups and includes a sample term in the design. Default: FALSE.
+  - `fdr_cutoff`: Numeric adjusted-P-value cutoff. NULL disables this filter in the heatmap; DE classification expects a numeric cutoff. Default: 0.05.
+  - `effect_cutoff`: Nonnegative numeric minimum absolute fitted expression difference for directional calls. This is on the assay data scale, not necessarily log fold-change. Default: 0.1.
+  - `robust`: Logical passed to limma::eBayes; robust moderation requires statmod. Default: TRUE.
+  - `verbose`: Logical; print analysis/filtering and ordering summaries. Default: TRUE.
+- **Output:** A data.frame, ordered by FDR and keyed by Protein row names. Columns: Protein, Group1/Group2, per-group means/SDs, AveExpr, Expression_difference, Cohen_d, moderated t, P.Value, BH FDR, B and Direction; nonconflicting assay feature metadata are appended. Cohen_d uses pooled between-analysis-unit SD even for paired designs, not paired-difference SD. Settings attribute records assay, contrast, original cell and fitted-unit counts, sample column, pairing, cutoffs and analysis unit. No files are written.
+
+```r
+DE <- limma_protein_pairwise(protein_object, sample_col = "Donor", paired = TRUE, group1 = "SI", group2 = "Colon")
+head(DE)
+attr(DE, "Settings")
+```
+
+## plot-de-heatmap
+
+- **Function:** `plot_DE_heatmap()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires SeuratObject, Matrix, ComplexHeatmap, circlize and RColorBrewer. Filters DE rows, removes duplicate features, computes cell-weighted group means and optionally clusters within direction blocks. Use mean_expression=as_is for imputed proteins. Heatmap means are cell-weighted even when DE used equally weighted sample means; align the object cell subset and interpret this distinction. Centered/z-scored or negative unscaled matrices use signed color limits. Does not perform DE.
+- **Inputs:**
+  - `de_result`: DE data.frame or edgeR TopTags object; for the included protein DE function specify gene_col=Protein and logfc_col=Expression_difference. Required.
+  - `object`: Seurat object providing expression and cell metadata. Supply the same cells used for the DE analysis when subsetting or pairing. Required.
+  - `group_col`: Character cell-metadata column defining the comparison or heatmap groups. Required.
+  - `group_order`: Character vector of at least two unique groups, in desired heatmap column order. Each must have cells. Required.
+  - `gene_col`: NULL detects common gene-name columns or uses nondefault row names; explicitly use Protein for limma_protein_pairwise output. Default: NULL.
+  - `logfc_col`: Character effect column; use Expression_difference for the included protein DE output. Default: logFC.
+  - `fdr_col`: NULL detects adj.P.Val, FDR, padj, p_val_adj or adj.P; otherwise name the adjusted-P column. Default: NULL.
+  - `direction_col`: Character direction column; if absent, derive two-group direction from effect sign and positive_group. Default: Direction.
+  - `direction_order`: NULL preserves factor levels or observed directions; otherwise unique labels covering all retained directions. Default: NULL.
+  - `positive_group`: NULL uses group_order[2]; otherwise group whose higher expression corresponds to positive effects when deriving directions. Default: NULL.
+  - `fdr_cutoff`: Numeric adjusted-P-value cutoff. NULL disables this filter in the heatmap; DE classification expects a numeric cutoff. Default: 0.05.
+  - `logfc_cutoff`: NULL disables effect filtering; otherwise minimum absolute effect value. Default: 0.
+  - `expr_cutoff`: NULL disables abundance filtering; otherwise minimum finite abundance from expr_col. Default: NULL.
+  - `expr_col`: NULL detects AveExpr or logCPM; otherwise abundance column for expr_cutoff. Default: NULL.
+  - `n_genes_per_direction`: NULL keeps all filtered rows; otherwise positive integer cap per direction after ordering and deduplication. Default: NULL.
+  - `exclude_directions`: Character direction labels excluded ignoring case; use character() to retain all directions. Default: c("NS", "Not significant", "Non-significant", "Unchanged").
+  - `order_by`: Choice logFC or adj.p. Order within directions by absolute effect or adjusted P value, respectively, before optional clustering. Default: c("logFC", "adj.p").
+  - `cluster_rows`: Logical; reorder rows within each direction block using group means. Columns remain in group_order. Default: TRUE.
+  - `clustering_distance`: Choice pearson, spearman or euclidean. Correlation distance is sqrt(2*(1-correlation)); constant rows are appended without correlation clustering. Default: c("pearson", "spearman", "euclidean").
+  - `clustering_method`: Character method passed to stats::hclust. Default: ward.D2.
+  - `assay`: Character assay name. For imputed protein data, use imputed. Default: RNA.
+  - `layer`: Character assay expression layer. Non-data layers require mean_expression=as_is. Default: data.
+  - `mean_expression`: Choice log1p_mean, linear_mean or as_is. First two undo log1p before group averaging; log1p_mean then logs the mean again. For imputed/arcsinh protein data choose as_is. Default: c("log1p_mean", "linear_mean", "as_is").
+  - `row_scaling`: Choice zscore, center, none or minmax, applied across group means per protein. Constant-row denominators are replaced by one. Default: c("zscore", "center", "none", "minmax").
+  - `colour_limit`: NULL derives limits from plotted values; otherwise positive finite scalar. Signed data use symmetric limits, including negative unscaled expression. Default: NULL.
+  - `colours`: Character color vector defining a continuous gradient; default BuPu colors are also saved in cell_qc_palettes$de_heatmap. Default: RColorBrewer::brewer.pal(9, "BuPu")[1:8].
+  - `show_gene_names`: Logical; display heatmap row names. Default: FALSE.
+  - `show_column_names`: Logical; display group column names. Default: TRUE.
+  - `show_direction`: Logical; show direction-block titles. Default: FALSE.
+  - `show_legend`: Logical; display the continuous color legend. Default: TRUE.
+  - `row_font_size`: Numeric row-name font size in points. Default: 8.
+  - `column_font_size`: Numeric column-name font size in points. Default: 11.
+  - `column_names_rot`: Numeric rotation of column names in degrees. Default: 90.
+  - `direction_font_size`: Numeric direction-block title font size in points. Default: 10.
+  - `row_gap`: Numeric direction-block gap in millimeters. Default: 0.
+  - `cell_height`: Numeric height per heatmap row in millimeters. Default: 2.
+  - `cell_width`: Numeric width per group column in millimeters. Default: 10.
+  - `heatmap_name`: NULL generates a scaling-specific legend title; otherwise character heatmap/legend name. Default: NULL.
+  - `draw_heatmap`: Logical; TRUE draws on the active graphics device, FALSE returns an undrawn heatmap. No output file is opened automatically. Default: TRUE.
+  - `verbose`: Logical; print analysis/filtering and ordering summaries. Default: TRUE.
+- **Output:** An invisible list with heatmap (ComplexHeatmap::Heatmap object) and plot_matrix (filtered, ordered, row-scaled group-mean matrix). With draw_heatmap=TRUE, the heatmap is also drawn on the active graphics device. Column ordering is fixed; row ordering is computed within direction blocks. Intermediate gene tables are not returned.
+
+```r
+Heatmap_result <- plot_DE_heatmap(DE, protein_object, "Tissue", c("SI", "Colon"), gene_col = "Protein", logfc_col = "Expression_difference", assay = "imputed", mean_expression = "as_is")
+Heatmap_result$plot_matrix
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -795,6 +878,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - Post-InfinityFlow background colors: `background_before_after` and `background_accents`.
 - Tissue-difference palettes: `tissue_concordance` and `tissue_rank_support`.
 - Backbone comparison palettes: `backbone_models`, `backbone_direction`, `backbone_robustness`, `backbone_screened_support`.
+- DE heatmap gradient: `de_heatmap` (BuPu, eight colors).
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.

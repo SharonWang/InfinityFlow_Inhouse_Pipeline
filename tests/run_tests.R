@@ -1,5 +1,6 @@
 # Run from the repository root: Rscript --vanilla tests/run_tests.R
 # Set TMP/TEMP to a writable D: folder before starting R on Windows.
+if (dir.exists("../R_library")) .libPaths(c(normalizePath("../R_library"), .libPaths()))
 source_warnings <- character()
 withCallingHandlers(source("InfinityFlow_Inhouse_Pipeline.R"), warning = function(w) {
     source_warnings <<- c(source_warnings, conditionMessage(w))
@@ -13,12 +14,14 @@ source("tests/test_prediction_qc.R")
 source("tests/test_background_qc.R")
 source("tests/test_group_difference.R")
 source("tests/test_backbone_robustness.R")
+source("tests/test_de_heatmap.R")
 stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
 dir.create(work)
 run_tests <- function() {
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    test_de_heatmap()
     test_prediction_qc()
     test_extended_qc()
     # Small complete Excel plate: duplicate marker, isotype match, blank.
@@ -117,12 +120,13 @@ run_tests <- function() {
         "qc_plate_layout", "qc_antibody_selection", "merge_fcs_for_infinityflow",
         "get_backbone_specification", "qc_cell_recovery", "qc_prediction_accuracy",
         "plot_prediction_targets", "qc_background_correction", "plot_background_targets",
-        "qc_group_difference", "plot_tissue_signature_candidates", "qc_backbone_robustness"),
+        "qc_group_difference", "plot_tissue_signature_candidates", "qc_backbone_robustness",
+        "limma_protein_pairwise", "plot_DE_heatmap"),
         function(name) is.function(env[[name]]), logical(1))),
         is.list(env$cell_qc_palettes))
     # Check each function's own Roxygen block against its formal parameters.
     lines <- readLines("InfinityFlow_Inhouse_Pipeline.R")
-    for (i in grep("^[a-z_]+ <- function", lines)) {
+    for (i in grep("^[A-Za-z_]+ <- function", lines)) {
         name <- sub(" <- function.*", "", lines[i])
         start <- i - 1L
         while (start > 1L && startsWith(lines[start - 1L], "#'")) start <- start - 1L
