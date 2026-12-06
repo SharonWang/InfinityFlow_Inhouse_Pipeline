@@ -1,0 +1,39 @@
+# Run selected lines from the repository root; replace these example paths.
+# CRAN: install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
+#                         "purrr", "ggplot2", "scales"))
+# Bioconductor: install.packages("BiocManager"); BiocManager::install("flowCore")
+for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+source("palettes/cell_qc_palettes.R")
+
+# 1. Manufacturer layout: four columns and the complete expected plate grid.
+Well_annotation <- get_well_annotation("data/LEGENDScreen.xlsx")
+# For custom sheet names: plate_sheets = c(PlateA = "My plate sheet").
+
+# 2. Discover files; plate labels must agree with the layout mapping.
+# Filename example: export_PlateA_1_1_A01_Lung.fcs
+FCS_metadata <- get_fcs_metadata("data/fcs",
+    tissue_patterns = c(Lung = "Lung", Spleen = "Spleen"), cell_type = "Immune")
+attr(FCS_metadata, "Excluded_files")
+
+# 3. Import once and reuse the resulting flowFrames.
+FCS_data <- get_fcs_data(FCS_metadata)
+attr(FCS_data, "Read_log")
+
+# 4. Technical QC and per-channel medians.
+FCS_metadata <- get_fcs_qc(FCS_metadata, FCS_data)
+attr(FCS_metadata, "Failed_QC")
+
+# 5. Join well annotations; unmatched files remain available for inspection.
+FCS_metadata <- annotate_fcs_metadata(FCS_metadata, Well_annotation)
+attr(FCS_metadata, "Missing_antibodies")
+
+# 6. Provide expected groups explicitly so entirely missing groups are detected.
+Cell_QC <- qc_cell_number(FCS_metadata, Well_annotation,
+    group_cols = "Tissue", expected_groups = c("Lung", "Spleen"),
+    min_cells = 50L, min_isotype_cells = 50L,
+    colours = c(Lung = "#8C96C6", Spleen = "#69A9A4"))
+Cell_QC$Group_summary
+Cell_QC$Failed_cell_wells
+print(Cell_QC$plots$Cell_counts)
+# Optional, with an existing output directory:
+# saveRDS(Cell_QC, "results/Cell_QC.rds")
