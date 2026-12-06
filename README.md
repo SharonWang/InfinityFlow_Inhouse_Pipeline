@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes seven functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes ten functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -16,7 +16,7 @@
 
 ```r
 install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
-                   "purrr", "ggplot2", "scales"))
+                   "purrr", "ggplot2", "scales", "ggridges"))
 # flowCore is distributed through Bioconductor:
 if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
 BiocManager::install("flowCore")
@@ -38,6 +38,9 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `get_fcs_qc(FCS_metadata, FCS_data)` — returns metadata with technical QC, channel medians, and failed-QC reports.
 - `annotate_fcs_metadata(FCS_metadata, Well_annotation)` — returns metadata joined to antibody annotations, with unmatched-file and missing-well reports.
 - `qc_cell_number(FCS_metadata, Well_annotation, expected_groups = ...)` — returns a list of cell-count tables, retention summaries, QC reports, plots, and settings.
+- `qc_missing_antibodies(Cell_QC)` — QC2: antibody and marker availability; see the [function guide](FUNCTIONS.md#qc-missing-antibodies) for inputs, reports and plots.
+- `qc_isotype_availability(Cell_QC, Well_annotation)` — QC3: matched-isotype availability and retention; see the [function guide](FUNCTIONS.md#qc-isotype-availability) for inputs, reports and plots.
+- `qc_fluorescence(Cell_QC, Isotype_QC, FCS_data)` — QC4: fluorescence background and isotype adjustment; see the [function guide](FUNCTIONS.md#qc-fluorescence) for inputs, reports and plots.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -56,10 +59,23 @@ Cell_QC <- qc_cell_number(FCS_metadata, Well_annotation,
     expected_groups = c("Lung", "Spleen"))
 Cell_QC$Group_summary
 print(Cell_QC$plots$Cell_counts)
+
+# QC2: antibody/marker coverage (independent of minimum cell counts).
+Missing_QC <- qc_missing_antibodies(Cell_QC)
+# QC3: exact isotype matching, control QC and antibody retention.
+Isotype_QC <- qc_isotype_availability(Cell_QC, Well_annotation)
+# QC4: pooled-cell fluorescence summaries and background/isotype comparisons.
+# Replace PE-A with the exploratory channel in your acquisition.
+Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC,
+    FCS_data = FCS_data, exploratory_channel = "PE-A")
+print(Fluorescence_QC$plots$All_channels)
 ```
 
 - [Individual function calls and output details](FUNCTIONS.md).
 - [Reusable named colors](InfinityFlow_Inhouse_Pipeline.R): well types, pass/fail status, and plot accents.
+- QC2 checks availability even for low-cell wells; QC3 applies antibody and isotype count thresholds.
+- QC4 requires at least two channels. Supply `FCS_data` for pooled-cell medians and cellular blank-well correlations; omit it for descriptive median-of-file-medians summaries.
+- Fluorescence correlations are descriptive background associations; adjusted signals do not change the original events.
 - Supply expected groups explicitly to detect groups absent from all files.
 - Export names must follow `export_Plate_RowIndex_ColIndex_WellIndex_Sample.fcs`; plate IDs must match the layout.
 - Multiple exports per well/group are summed; confirm that exported populations do not overlap.
@@ -68,7 +84,7 @@ print(Cell_QC$plots$Cell_counts)
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all seven documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all ten documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

@@ -1,12 +1,19 @@
 # Run from the repository root: Rscript --vanilla tests/run_tests.R
 # Set TMP/TEMP to a writable D: folder before starting R on Windows.
-source("InfinityFlow_Inhouse_Pipeline.R")
+source_warnings <- character()
+withCallingHandlers(source("InfinityFlow_Inhouse_Pipeline.R"), warning = function(w) {
+    source_warnings <<- c(source_warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+})
+stopifnot(length(source_warnings) == 0L)
+source("tests/test_extended_qc.R")
 stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
 dir.create(work)
 run_tests <- function() {
     on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    test_extended_qc()
     # Small complete Excel plate: duplicate marker, isotype match, blank.
     layout <- data.frame(Well = c("A1", "A2", "A3", "A4"),
         Marker = c("CD3", "CD3", "IgG isotype", "Blank"),
@@ -98,7 +105,8 @@ run_tests <- function() {
         sys.source("pipeline.R", envir = env)
     })
     stopifnot(all(vapply(c("theme_cell", "get_well_annotation", "get_fcs_metadata",
-        "get_fcs_data", "get_fcs_qc", "annotate_fcs_metadata", "qc_cell_number"),
+        "get_fcs_data", "get_fcs_qc", "annotate_fcs_metadata", "qc_cell_number",
+        "qc_missing_antibodies", "qc_isotype_availability", "qc_fluorescence"),
         function(name) is.function(env[[name]]), logical(1))),
         is.list(env$cell_qc_palettes))
     # Check each function's own Roxygen block against its formal parameters.

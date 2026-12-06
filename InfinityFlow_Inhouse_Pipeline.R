@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all seven functions and cell_qc_palettes.
+# Source this file once to load all ten functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -16,6 +16,54 @@ cell_qc_palettes <- list(
     qc_status = c(Failed = "#D87A91", Passed = "#69A9A4"),
     accents = c(threshold = "#B74758", axis_text = "#333333")
 )
+
+# QC2--QC4 categorical palettes and fluorescence scales.
+cell_qc_palettes$antibody_availability <- c(
+    "Available" = "#83B6A3",
+    "Missing FCS" = "#D5D8DB",
+    "Read failed" = "#AD5665",
+    "Empty" = "#B9C7D9",
+    "Technical QC failed" = "#E5B479"
+)
+
+cell_qc_palettes$antibody_coverage <- c(
+    "Complete" = "#83B6A3",
+    "Partially missing" = "#E5B479",
+    "Completely missing" = "#D5D8DB",
+    "Unusable group" = "#D88999"
+)
+
+cell_qc_palettes$marker_coverage <- c(
+    "Fully available" = "#83B6A3",
+    "Available with incomplete antibodies" = "#B9D8C9",
+    "No fully available antibody" = "#E5B479",
+    "No usable antibody" = "#D88999",
+    "Completely missing marker" = "#D5D8DB"
+)
+
+cell_qc_palettes$isotype_status <- c(
+    "Pass" = "#83B6A3",
+    "Missing FCS" = "#D5D8DB",
+    "Missing group" = "#E5B479",
+    "Read failed" = "#AD5665",
+    "Empty" = "#B9C7D9",
+    "Technical QC failed" = "#BE7183",
+    "Low cell number" = "#D88999",
+    "Invalid control annotation" = "#8C7EB5",
+    "No exact isotype match" = "#B0A0CB"
+)
+
+cell_qc_palettes$isotype_impact <- c(
+    "Retained" = "#69A9A4",
+    "Lost due to isotype" = "#D87A91",
+    "Antibody cell QC failed" = "#D5D8DB"
+)
+
+cell_qc_palettes$background_correlation <- c(low = "#69A9A4", mid = "#FFFFFF", high = "#D87A91", missing = "#D5D8DB")
+
+cell_qc_palettes$adjustment_direction <- c("Direction reversed" = "#D87A91", "Direction retained" = "#69A9A4", "Zero difference" = "#D5D8DB")
+
+cell_qc_palettes$isotype_cutoff <- c("Antibody cell QC" = "#8C96C6", "Antibody + isotype QC" = "#69A9A4")
 
 # ============================================================
 # theme_cell
@@ -3698,6 +3746,4429 @@ qc_cell_number <- function(
             cell_cutoffs = cell_cutoffs,
             colours = group_colours,
             pass_status = pass_status
+        )
+    ))
+}
+
+# ============================================================
+# QC2: antibody and marker availability
+# ============================================================
+
+#' QC2: antibody and marker availability
+#'
+#' @description Requires dplyr, tidyr, stringr and ggplot2. Evaluates antibody availability
+#'   independently of minimum cell thresholds: any positive usable count is Available, including
+#'   low-cell wells. Missing FCS, failed reads, empty exports and technical failures remain
+#'   distinct. Marker names are grouped ignoring case and repeated whitespace; individual wells
+#'   and clones are retained. Coverage is complete only when every expected group has usable
+#'   cells. No input objects are modified and no files are written.
+#' @param Cell_number_QC List returned by qc_cell_number(), including the complete
+#'   Well_group_counts grid, Well_counts and Settings$expected_groups. Counts must describe all
+#'   expected groups for every antibody well.
+#' @param show_clone Logical scalar; default TRUE. Include clone names in missing-antibody plot
+#'   labels.
+#' @param verbose Logical scalar; default TRUE. Print overall, group, plate and marker coverage
+#'   reports.
+#' @return A named list containing:
+#' \describe{
+#' \item{Overall_summary}{One-row antibody-well coverage totals and complete-coverage
+#'   percentage.}
+#' \item{Coverage_summary}{Expected, observed, usable and unavailable antibody counts and
+#'   percentages by group.}
+#' \item{Plate_coverage}{Complete and incomplete antibody counts by plate.}
+#' \item{Antibody_group_QC}{One row per antibody well/group with Availability_status, Has_FCS
+#'   and Has_usable_cells.}
+#' \item{Antibody_coverage}{Per-well coverage status, group counts, event totals, group-name
+#'   reports and wide group-specific event/status columns.}
+#' \item{Missing_antibodies}{Antibody wells without any FCS in any expected group.}
+#' \item{Partially_missing_antibodies}{Antibody wells missing FCS in some expected groups.}
+#' \item{Missing_antibody_groups}{Individual antibody/group combinations with no FCS.}
+#' \item{Unusable_antibody_groups}{Antibody/group combinations with exports but no usable
+#'   cells.}
+#' \item{Unusable_antibodies}{Wells with at least one existing but unusable group export.}
+#' \item{Incomplete_antibodies}{All wells without complete usable coverage.}
+#' \item{Available_antibodies}{Wells with usable cells in every expected group, regardless of
+#'   cell-count cutoff.}
+#' \item{Marker_coverage}{Per-biological-marker coverage across all associated antibody wells
+#'   and clones.}
+#' \item{Marker_coverage_summary}{Counts of biological markers in each availability category.}
+#' \item{Missing_markers}{Biological markers for which every associated antibody well lacks
+#'   FCS.}
+#' \item{Markers_without_complete_antibody}{Markers with no antibody well usable across all
+#'   expected groups.}
+#' \item{Duplicated_marker_coverage}{Marker coverage rows with more than one antibody well.}
+#' \item{plots}{Named ggplot list: Antibody_coverage, Plate_coverage, Missing_antibodies and
+#'   Marker_coverage. Missing_antibodies is NULL when coverage is complete.}
+#' \item{Settings}{Expected group order, show_clone and status_colours.}
+#' }
+#' @examples
+#' \dontrun{
+#' Missing_QC <- qc_missing_antibodies(Cell_QC)
+#' Missing_QC$Missing_markers
+#' print(Missing_QC$plots$Antibody_coverage)
+#' }
+qc_missing_antibodies <- function(
+    Cell_number_QC,
+    show_clone = TRUE,
+    verbose = TRUE
+) {
+    # Local dependency resolution keeps source() sufficient for callers.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    if (!requireNamespace("stringr", quietly = TRUE)) stop("The stringr package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Validate inputs
+    # --------------------------------------------------------
+    stopifnot(
+        !is.null(Cell_number_QC$Well_group_counts),
+        !is.null(Cell_number_QC$Well_counts),
+        !is.null(Cell_number_QC$Settings$expected_groups)
+    )
+    required_cols <- c(
+        "WellID",
+        "Plate",
+        "Well",
+        "Marker",
+        "Clone",
+        "Type",
+        "Group",
+        "N_FCS",
+        "N_FCS_readable",
+        "N_FCS_usable",
+        "N_Events_observed",
+        "N_Events_usable"
+    )
+    missing_cols <- setdiff(
+        required_cols,
+        colnames(Cell_number_QC$Well_group_counts)
+    )
+    if (length(missing_cols)) {
+        stop(
+            "Missing columns: ",
+            paste(missing_cols, collapse = ", ")
+        )
+    }
+    GROUP_ORDER <-
+        Cell_number_QC$Settings$expected_groups$Group
+    stopifnot(
+        length(GROUP_ORDER) > 0L,
+        !anyNA(GROUP_ORDER),
+        !anyDuplicated(GROUP_ORDER)
+    )
+    # --------------------------------------------------------
+    # 2. Define QC status and colours
+    # --------------------------------------------------------
+    STATUS_ORDER <- c(
+        "Available",
+        "Missing FCS",
+        "Read failed",
+        "Empty",
+        "Technical QC failed"
+    )
+    STATUS_COLORS <- c(
+        "Available"           = "#83B6A3",
+        "Missing FCS"         = "#D5D8DB",
+        "Read failed"         = "#AD5665",
+        "Empty"               = "#B9C7D9",
+        "Technical QC failed" = "#E5B479"
+    )
+    COVERAGE_COLORS <- c(
+        "Complete"           = "#83B6A3",
+        "Partially missing"  = "#E5B479",
+        "Completely missing" = "#D5D8DB",
+        "Unusable group"     = "#D88999"
+    )
+    # --------------------------------------------------------
+    # 3. Extract antibody wells only
+    # --------------------------------------------------------
+    Antibody_group_QC <- Cell_number_QC$Well_group_counts %>%
+        dplyr::filter(
+            Type == "Antibody"
+        ) %>%
+        dplyr::mutate(
+            Availability_status = dplyr::case_when(
+                N_FCS == 0 ~
+                    "Missing FCS",
+                N_FCS_readable == 0 ~
+                    "Read failed",
+                N_FCS_readable == N_FCS &
+                    N_Events_observed == 0 ~
+                    "Empty",
+                N_Events_usable == 0 ~
+                    "Technical QC failed",
+                TRUE ~
+                    "Available"
+            ),
+            Has_FCS =
+                N_FCS > 0,
+            Has_usable_cells =
+                N_Events_usable > 0
+        ) %>%
+        dplyr::arrange(
+            Plate,
+            Well,
+            Group
+        )
+    if (!nrow(Antibody_group_QC)) {
+        stop("No antibody wells found.")
+    }
+    stopifnot(
+        !anyDuplicated(
+            Antibody_group_QC[, c("WellID", "Group")]
+        ),
+        all(
+            Antibody_group_QC %>%
+                dplyr::count(WellID) %>%
+                dplyr::pull(n) == length(GROUP_ORDER)
+        )
+    )
+    # --------------------------------------------------------
+    # 4. Summarize availability per antibody well
+    # --------------------------------------------------------
+    Antibody_coverage <- Antibody_group_QC %>%
+        dplyr::group_by(
+            WellID,
+            Plate,
+            Well,
+            Marker,
+            Clone,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Expected_groups = dplyr::n(),
+            N_Groups_with_FCS = sum(
+                Has_FCS
+            ),
+            N_Groups_available = sum(
+                Has_usable_cells
+            ),
+            N_Missing_groups = sum(
+                Availability_status == "Missing FCS"
+            ),
+            N_Read_failed_groups = sum(
+                Availability_status == "Read failed"
+            ),
+            N_Empty_groups = sum(
+                Availability_status == "Empty"
+            ),
+            N_Technical_failed_groups = sum(
+                Availability_status == "Technical QC failed"
+            ),
+            N_FCS = sum(
+                N_FCS
+            ),
+            N_FCS_usable = sum(
+                N_FCS_usable
+            ),
+            N_Events_total = sum(
+                N_Events_usable
+            ),
+            Min_group_events = min(
+                N_Events_usable
+            ),
+            Missing_groups = paste(
+                Group[!Has_FCS],
+                collapse = "; "
+            ),
+            Unusable_groups = paste(
+                Group[Has_FCS & !Has_usable_cells],
+                collapse = "; "
+            ),
+            Available_groups = paste(
+                Group[Has_usable_cells],
+                collapse = "; "
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Coverage_status = dplyr::case_when(
+                N_Groups_with_FCS == 0 ~
+                    "Completely missing",
+                N_Groups_with_FCS <
+                    N_Expected_groups ~
+                    "Partially missing",
+                N_Groups_available <
+                    N_Expected_groups ~
+                    "Unusable group",
+                TRUE ~
+                    "Complete"
+            ),
+            Complete_coverage =
+                Coverage_status == "Complete",
+            Coverage_pct =
+                100 * N_Groups_with_FCS /
+                N_Expected_groups,
+            Usable_coverage_pct =
+                100 * N_Groups_available /
+                N_Expected_groups
+        )
+    # --------------------------------------------------------
+    # 5. Add group-specific cell counts and statuses
+    # --------------------------------------------------------
+    Antibody_group_wide <- Antibody_group_QC %>%
+        dplyr::select(
+            WellID,
+            Group,
+            N_Events_usable,
+            Availability_status
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Group,
+            values_from = c(
+                N_Events_usable,
+                Availability_status
+            ),
+            names_glue = "{Group}_{.value}"
+        )
+    Antibody_coverage <- Antibody_coverage %>%
+        dplyr::left_join(
+            Antibody_group_wide,
+            by = "WellID"
+        ) %>%
+        dplyr::arrange(
+            Plate,
+            Well
+        )
+    # --------------------------------------------------------
+    # 6. Completely missing antibodies
+    # --------------------------------------------------------
+    Missing_antibodies <- Antibody_coverage %>%
+        dplyr::filter(
+            Coverage_status == "Completely missing"
+        )
+    # --------------------------------------------------------
+    # 7. Partially missing antibodies
+    # --------------------------------------------------------
+    Partially_missing_antibodies <- Antibody_coverage %>%
+        dplyr::filter(
+            Coverage_status == "Partially missing"
+        )
+    Missing_antibody_groups <- Antibody_group_QC %>%
+        dplyr::filter(
+            Availability_status == "Missing FCS"
+        )
+    # --------------------------------------------------------
+    # 8. Existing but unusable antibody exports
+    # --------------------------------------------------------
+    Unusable_antibody_groups <- Antibody_group_QC %>%
+        dplyr::filter(
+            Has_FCS,
+            !Has_usable_cells
+        )
+    Unusable_antibodies <- Antibody_coverage %>%
+        dplyr::filter(
+            N_Groups_with_FCS >
+                N_Groups_available
+        )
+    # All antibodies without complete usable coverage
+    Incomplete_antibodies <- Antibody_coverage %>%
+        dplyr::filter(
+            !Complete_coverage
+        )
+    Available_antibodies <- Antibody_coverage %>%
+        dplyr::filter(
+            Complete_coverage
+        )
+    # --------------------------------------------------------
+    # 9. Summarize coverage per biological group
+    # --------------------------------------------------------
+    Coverage_summary <- Antibody_group_QC %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Expected_antibodies = dplyr::n(),
+            N_With_FCS = sum(
+                Has_FCS
+            ),
+            N_Available = sum(
+                Has_usable_cells
+            ),
+            N_Missing = sum(
+                Availability_status == "Missing FCS"
+            ),
+            N_Read_failed = sum(
+                Availability_status == "Read failed"
+            ),
+            N_Empty = sum(
+                Availability_status == "Empty"
+            ),
+            N_Technical_failed = sum(
+                Availability_status == "Technical QC failed"
+            ),
+            Coverage_pct =
+                100 * N_With_FCS /
+                N_Expected_antibodies,
+            Usable_coverage_pct =
+                100 * N_Available /
+                N_Expected_antibodies,
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        ) %>%
+        dplyr::arrange(Group)
+    # --------------------------------------------------------
+    # 10. Summarize overall antibody coverage
+    # --------------------------------------------------------
+    Overall_summary <- Antibody_coverage %>%
+        dplyr::summarise(
+            N_Expected_antibodies = dplyr::n(),
+            N_Completely_missing =
+                sum(
+                    Coverage_status == "Completely missing"
+                ),
+            N_Partially_missing =
+                sum(
+                    Coverage_status == "Partially missing"
+                ),
+            N_With_unusable_groups =
+                sum(
+                    Coverage_status == "Unusable group"
+                ),
+            N_Complete =
+                sum(Complete_coverage),
+            Complete_coverage_pct =
+                100 * N_Complete /
+                N_Expected_antibodies
+        )
+    # --------------------------------------------------------
+    # 11. Summarize coverage per plate
+    # --------------------------------------------------------
+    Plate_coverage <- Antibody_coverage %>%
+        dplyr::group_by(Plate) %>%
+        dplyr::summarise(
+            N_Expected_antibodies = dplyr::n(),
+            N_Completely_missing = sum(
+                Coverage_status == "Completely missing"
+            ),
+            N_Partially_missing = sum(
+                Coverage_status == "Partially missing"
+            ),
+            N_With_unusable_groups = sum(
+                Coverage_status == "Unusable group"
+            ),
+            N_Complete = sum(
+                Complete_coverage
+            ),
+            Complete_coverage_pct =
+                100 * N_Complete /
+                N_Expected_antibodies,
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 12. Biological marker-level coverage
+    #
+    # Multiple antibody clones may target the same marker.
+    # Losing one clone does not necessarily mean losing
+    # the entire biological marker.
+    # --------------------------------------------------------
+    Marker_coverage <- Antibody_coverage %>%
+        dplyr::mutate(
+            Marker_key = tolower(
+                stringr::str_squish(Marker)
+            )
+        ) %>%
+        dplyr::group_by(Marker_key) %>%
+        dplyr::summarise(
+            Marker = dplyr::first(Marker),
+            N_Antibody_wells = dplyr::n(),
+            N_Clones = dplyr::n_distinct(
+                Clone,
+                na.rm = TRUE
+            ),
+            N_Wells_with_FCS = sum(
+                N_Groups_with_FCS > 0
+            ),
+            N_Wells_with_usable_cells = sum(
+                N_Groups_available > 0
+            ),
+            N_Wells_complete = sum(
+                Complete_coverage
+            ),
+            N_Wells_incomplete = sum(
+                !Complete_coverage
+            ),
+            Clones = paste(
+                unique(na.omit(Clone)),
+                collapse = "; "
+            ),
+            All_wells = paste(
+                WellID,
+                collapse = "; "
+            ),
+            Available_wells = paste(
+                WellID[Complete_coverage],
+                collapse = "; "
+            ),
+            Missing_wells = paste(
+                WellID[N_Groups_with_FCS == 0],
+                collapse = "; "
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Marker_status = dplyr::case_when(
+                N_Wells_with_FCS == 0 ~
+                    "Completely missing marker",
+                N_Wells_with_usable_cells == 0 ~
+                    "No usable antibody",
+                N_Wells_complete == 0 ~
+                    "No fully available antibody",
+                N_Wells_complete <
+                    N_Antibody_wells ~
+                    "Available with incomplete antibodies",
+                TRUE ~
+                    "Fully available"
+            )
+        ) %>%
+        dplyr::select(-Marker_key) %>%
+        dplyr::arrange(Marker)
+    Missing_markers <- Marker_coverage %>%
+        dplyr::filter(
+            Marker_status == "Completely missing marker"
+        )
+    Markers_without_complete_antibody <- Marker_coverage %>%
+        dplyr::filter(
+            N_Wells_complete == 0
+        )
+    Duplicated_marker_coverage <- Marker_coverage %>%
+        dplyr::filter(
+            N_Antibody_wells > 1
+        )
+    # --------------------------------------------------------
+    # 13. Plot 1: antibody availability per biological group
+    # --------------------------------------------------------
+    Coverage_plot_data <- Antibody_group_QC %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Availability_status = factor(
+                Availability_status,
+                levels = STATUS_ORDER
+            )
+        ) %>%
+        dplyr::count(
+            Group,
+            Availability_status,
+            name = "N_Antibodies",
+            .drop = FALSE
+        )
+    p_antibody_coverage <- ggplot2::ggplot(
+        Coverage_plot_data,
+        ggplot2::aes(
+            x = Group,
+            y = N_Antibodies,
+            fill = Availability_status
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.65,
+            colour = "white",
+            linewidth = 0.4
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(
+                label = ifelse(
+                    N_Antibodies > 0,
+                    N_Antibodies,
+                    ""
+                )
+            ),
+            position = ggplot2::position_stack(
+                vjust = 0.5
+            ),
+            size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(
+            values = STATUS_COLORS,
+            drop = FALSE
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, NA),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.05)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of antibody wells",
+            title = "Antibody availability"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "right"
+        )
+    # --------------------------------------------------------
+    # 14. Plot 2: overall antibody coverage per plate
+    # --------------------------------------------------------
+    Plate_plot_data <- Antibody_coverage %>%
+        dplyr::mutate(
+            Coverage_status = factor(
+                Coverage_status,
+                levels = names(COVERAGE_COLORS)
+            )
+        ) %>%
+        dplyr::count(
+            Plate,
+            Coverage_status,
+            name = "N_Antibodies"
+        )
+    p_plate_coverage <- ggplot2::ggplot(
+        Plate_plot_data,
+        ggplot2::aes(
+            x = Plate,
+            y = N_Antibodies,
+            fill = Coverage_status
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.65,
+            colour = "white",
+            linewidth = 0.4
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = N_Antibodies),
+            position = ggplot2::position_stack(
+                vjust = 0.5
+            ),
+            size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(
+            values = COVERAGE_COLORS,
+            drop = FALSE
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, NA),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.05)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of antibody wells",
+            title = "Antibody coverage across plates"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "right"
+        )
+    # --------------------------------------------------------
+    # 15. Plot 3: missing and unusable antibody heatmap
+    # --------------------------------------------------------
+    Missing_plot_data <- Antibody_group_QC %>%
+        dplyr::filter(
+            WellID %in%
+                Incomplete_antibodies$WellID
+        ) %>%
+        dplyr::mutate(
+            Label = if (show_clone) {
+                paste0(
+                    WellID,
+                    " | ",
+                    Marker,
+                    ifelse(
+                        is.na(Clone),
+                        "",
+                        paste0(" (", Clone, ")")
+                    )
+                )
+            } else {
+                paste0(
+                    WellID,
+                    " | ",
+                    Marker
+                )
+            },
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Availability_status = factor(
+                Availability_status,
+                levels = STATUS_ORDER
+            )
+        ) %>%
+        dplyr::arrange(
+            Plate,
+            Well
+        )
+    p_missing_antibodies <- NULL
+    if (nrow(Missing_plot_data) > 0L) {
+        Missing_plot_data$Label <- factor(
+            Missing_plot_data$Label,
+            levels = rev(
+                unique(Missing_plot_data$Label)
+            )
+        )
+        p_missing_antibodies <- ggplot2::ggplot(
+            Missing_plot_data,
+            ggplot2::aes(
+                x = Group,
+                y = Label,
+                fill = Availability_status
+            )
+        ) +
+            ggplot2::geom_tile(
+                colour = "white",
+                linewidth = 0.6,
+                width = 0.95,
+                height = 0.95
+            ) +
+            ggplot2::geom_text(
+                ggplot2::aes(
+                    label = dplyr::case_when(
+                        Availability_status == "Missing FCS" ~
+                            "Missing",
+                        Availability_status == "Read failed" ~
+                            "Failed",
+                        Availability_status == "Empty" ~
+                            "0",
+                        Availability_status == "Technical QC failed" ~
+                            "QC fail",
+                        TRUE ~
+                            as.character(N_Events_usable)
+                    )
+                ),
+                size = 3
+            ) +
+            ggplot2::scale_fill_manual(
+                values = STATUS_COLORS,
+                drop = FALSE
+            ) +
+            ggplot2::scale_x_discrete(
+                position = "top"
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = NULL,
+                title = "Missing and unusable antibodies",
+                subtitle = paste0(
+                    nrow(Incomplete_antibodies),
+                    " antibody wells with incomplete coverage"
+                )
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                axis.line = ggplot2::element_blank(),
+                axis.ticks = ggplot2::element_blank(),
+                axis.text.y = ggplot2::element_text(
+                    size = 9
+                ),
+                legend.position = "right"
+            )
+    }
+    # --------------------------------------------------------
+    # 16. Plot 4: biological marker coverage
+    # --------------------------------------------------------
+    MARKER_STATUS_ORDER <- c(
+        "Fully available",
+        "Available with incomplete antibodies",
+        "No fully available antibody",
+        "No usable antibody",
+        "Completely missing marker"
+    )
+    MARKER_COLORS <- c(
+        "Fully available" =
+            "#83B6A3",
+        "Available with incomplete antibodies" =
+            "#B9D8C9",
+        "No fully available antibody" =
+            "#E5B479",
+        "No usable antibody" =
+            "#D88999",
+        "Completely missing marker" =
+            "#D5D8DB"
+    )
+    Marker_coverage_summary <- Marker_coverage %>%
+        dplyr::mutate(
+            Marker_status = factor(
+                Marker_status,
+                levels = MARKER_STATUS_ORDER
+            )
+        ) %>%
+        dplyr::count(
+            Marker_status,
+            name = "N_Markers",
+            .drop = FALSE
+        )
+    p_marker_coverage <- ggplot2::ggplot(
+        Marker_coverage_summary,
+        ggplot2::aes(
+            x = Marker_status,
+            y = N_Markers,
+            fill = Marker_status
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.65,
+            linewidth = 0.3
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = N_Markers),
+            hjust = -0.2,
+            size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(
+            values = MARKER_COLORS
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, NA),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.15)
+            )
+        ) +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of biological markers",
+            title = "Biological marker coverage"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 17. Print summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n")
+        cat("========================================\n")
+        cat("QC2: Missing antibody QC\n")
+        cat("========================================\n")
+        cat("\nOverall antibody coverage:\n")
+        print(
+            as.data.frame(Overall_summary),
+            row.names = FALSE
+        )
+        cat("\nGroup-specific antibody coverage:\n")
+        print(
+            as.data.frame(Coverage_summary),
+            row.names = FALSE
+        )
+        cat("\nPlate-specific antibody coverage:\n")
+        print(
+            as.data.frame(Plate_coverage),
+            row.names = FALSE
+        )
+        cat("\nBiological marker coverage:\n")
+        print(
+            as.data.frame(Marker_coverage_summary),
+            row.names = FALSE
+        )
+        cat(
+            "\nCompletely missing antibody wells:",
+            nrow(Missing_antibodies),
+            "\n"
+        )
+        cat(
+            "Partially missing antibody wells:",
+            nrow(Partially_missing_antibodies),
+            "\n"
+        )
+        cat(
+            "Antibody wells with existing but unusable exports:",
+            nrow(Unusable_antibodies),
+            "\n"
+        )
+        cat(
+            "Antibody wells with complete usable coverage:",
+            nrow(Available_antibodies),
+            "\n"
+        )
+        cat(
+            "Completely missing biological markers:",
+            nrow(Missing_markers),
+            "\n"
+        )
+        cat(
+            "Markers without a fully available antibody:",
+            nrow(Markers_without_complete_antibody),
+            "\n"
+        )
+        if (nrow(Missing_antibodies) > 0L) {
+            cat("\nCompletely missing antibodies:\n")
+            print(
+                Missing_antibodies %>%
+                    dplyr::select(
+                        Plate,
+                        Well,
+                        Marker,
+                        Clone,
+                        Missing_groups
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        if (nrow(Partially_missing_antibodies) > 0L) {
+            cat("\nPartially missing antibodies:\n")
+            print(
+                Partially_missing_antibodies %>%
+                    dplyr::select(
+                        Plate,
+                        Well,
+                        Marker,
+                        Clone,
+                        Missing_groups,
+                        Available_groups
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        if (nrow(Missing_markers) > 0L) {
+            cat("\nCompletely missing biological markers:\n")
+            print(
+                Missing_markers %>%
+                    dplyr::select(
+                        Marker,
+                        Clones,
+                        All_wells
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        cat("========================================\n")
+    }
+    # --------------------------------------------------------
+    # 18. Return all QC results
+    # --------------------------------------------------------
+    return(list(
+        Overall_summary =
+            Overall_summary,
+        Coverage_summary =
+            Coverage_summary,
+        Plate_coverage =
+            Plate_coverage,
+        Antibody_group_QC =
+            Antibody_group_QC,
+        Antibody_coverage =
+            Antibody_coverage,
+        Missing_antibodies =
+            Missing_antibodies,
+        Partially_missing_antibodies =
+            Partially_missing_antibodies,
+        Missing_antibody_groups =
+            Missing_antibody_groups,
+        Unusable_antibody_groups =
+            Unusable_antibody_groups,
+        Unusable_antibodies =
+            Unusable_antibodies,
+        Incomplete_antibodies =
+            Incomplete_antibodies,
+        Available_antibodies =
+            Available_antibodies,
+        Marker_coverage =
+            Marker_coverage,
+        Marker_coverage_summary =
+            Marker_coverage_summary,
+        Missing_markers =
+            Missing_markers,
+        Markers_without_complete_antibody =
+            Markers_without_complete_antibody,
+        Duplicated_marker_coverage =
+            Duplicated_marker_coverage,
+        plots = list(
+            Antibody_coverage =
+                p_antibody_coverage,
+            Plate_coverage =
+                p_plate_coverage,
+            Missing_antibodies =
+                p_missing_antibodies,
+            Marker_coverage =
+                p_marker_coverage
+        ),
+        Settings = list(
+            expected_groups =
+                GROUP_ORDER,
+            show_clone =
+                show_clone,
+            status_colours =
+                STATUS_COLORS
+        )
+    ))
+}
+
+
+# ============================================================
+# QC3: matched-isotype availability and retention
+# ============================================================
+
+#' QC3: matched-isotype availability and retention
+#'
+#' @description Requires dplyr, tidyr, tibble, purrr, ggplot2 and scales. Re-evaluates antibody
+#'   and isotype cell thresholds without rerunning QC1. Isotypes must reference themselves and
+#'   have a nonblank Isotype annotation. Antibody-to-control links require exact Isotype text,
+#'   Infinity target and well mapping. A control must pass in every expected group; an antibody
+#'   passes combined QC only if its own cell QC and its exact control both pass. No input
+#'   objects are modified and no files are written.
+#' @param Cell_number_QC List from qc_cell_number(), containing Well_group_counts and Settings.
+#'   The well/group grid must match Well_annotation exactly.
+#' @param Well_annotation Data.frame from get_well_annotation(). Required columns: WellID,
+#'   Plate, Well, Marker, Clone, Type, Isotype, Infinity_target, Infinity_isotype,
+#'   Isotype_WellID and Isotype_match_status. WellID and Infinity_target must be unique and
+#'   nonmissing.
+#' @param min_cells NULL (default) inherits the QC1 antibody threshold; otherwise a positive
+#'   integer scalar specifying minimum usable antibody events per group.
+#' @param min_isotype_cells NULL (default) inherits the QC1 isotype threshold; otherwise a
+#'   positive integer scalar specifying minimum usable isotype events per group.
+#' @param isotype_cutoffs Numeric vector of positive integer thresholds for isotype sensitivity
+#'   analysis. Default c(1, 10, 20, 30, 40, 50, 75, 100, 150, 200); the configured
+#'   min_isotype_cells is always included.
+#' @param colours NULL (default) inherits QC1 group colours. Otherwise a uniquely named
+#'   character vector matching expected group labels. Unspecified groups retain Dark 3 HCL
+#'   colours.
+#' @param show_clone Logical scalar; default TRUE. Include clone names in isotype plot labels.
+#' @param verbose Logical scalar; default TRUE. Print isotype status, antibody losses and cutoff
+#'   summaries.
+#' @return A named list containing:
+#' \describe{
+#' \item{Overall_summary}{One-row isotype availability, antibody cell-pass, loss and
+#'   combined-retention counts.}
+#' \item{Group_summary}{Isotype count, missing/low-cell/pass counts, total cells and median
+#'   cells by group.}
+#' \item{Isotype_overview}{Per-control annotations, self-reference validity, own/control QC,
+#'   wide group counts/statuses and impact on associated antibodies.}
+#' \item{Isotype_group_QC}{Per-control/group counts, cell QC and all-group control
+#'   validity/status.}
+#' \item{Isotype_impact}{Associated, lost and retained antibody counts and marker names for each
+#'   exactly matched control.}
+#' \item{Antibody_isotype_QC}{Per-antibody own QC, exact-match flag, matched control
+#'   counts/status, Combined_QC_pass/status and Lost_due_to_isotype.}
+#' \item{Missing_isotypes}{Controls with no FCS in any group.}
+#' \item{Partially_missing_isotypes}{Controls with exports in some but not all expected groups.}
+#' \item{Missing_isotype_groups}{Control/group rows without FCS.}
+#' \item{Low_cell_isotype_groups}{Control/group rows below the current isotype cell threshold.}
+#' \item{Failed_isotypes}{Controls failing cell QC or reference-annotation validation.}
+#' \item{Available_isotypes}{Valid controls passing in every group.}
+#' \item{Antibodies_without_exact_isotype}{Antibodies without a valid exact control mapping.}
+#' \item{Antibodies_lost_due_to_isotype}{Antibodies passing their own cell QC but failing
+#'   matched-isotype requirements.}
+#' \item{Antibodies_with_failed_matched_isotype}{Own-cell-pass antibodies with an exact match
+#'   whose control fails QC.}
+#' \item{Cutoff_summary}{Isotype and antibody retention across isotype cutoffs while holding the
+#'   antibody threshold fixed.}
+#' \item{plots}{Named ggplot list: Isotype_counts, Isotype_availability, Isotype_impact,
+#'   Isotype_cutoff and Isotype_retention. Control-specific plots may be NULL when there are no
+#'   controls.}
+#' \item{Settings}{Expected group labels, effective antibody/isotype thresholds, cutoff vector,
+#'   resolved colours and show_clone.}
+#' }
+#' @examples
+#' \dontrun{
+#' Isotype_QC <- qc_isotype_availability(Cell_QC, Well_annotation)
+#' Isotype_QC$Antibodies_lost_due_to_isotype
+#' print(Isotype_QC$plots$Isotype_cutoff)
+#' }
+qc_isotype_availability <- function(
+    Cell_number_QC,
+    Well_annotation,
+    min_cells = NULL,
+    min_isotype_cells = NULL,
+    isotype_cutoffs = c(1, 10, 20, 30, 40, 50, 75, 100, 150, 200),
+    colours = NULL,
+    show_clone = TRUE,
+    verbose = TRUE
+) {
+    # Local dependency resolution keeps source() sufficient for callers.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("purrr", quietly = TRUE)) stop("The purrr package is required.")
+    if (!requireNamespace("scales", quietly = TRUE)) stop("The scales package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Validate inputs
+    # --------------------------------------------------------
+    stopifnot(
+        !is.null(Cell_number_QC$Well_group_counts),
+        !is.null(Cell_number_QC$Settings$expected_groups)
+    )
+    required_cols <- c(
+        "WellID",
+        "Plate",
+        "Well",
+        "Marker",
+        "Clone",
+        "Type",
+        "Isotype",
+        "Infinity_target",
+        "Infinity_isotype",
+        "Isotype_WellID",
+        "Isotype_match_status"
+    )
+    missing_cols <- setdiff(
+        required_cols,
+        colnames(Well_annotation)
+    )
+    if (length(missing_cols)) {
+        stop(
+            "Missing Well_annotation columns: ",
+            paste(missing_cols, collapse = ", ")
+        )
+    }
+    stopifnot(
+        !anyNA(Well_annotation$WellID),
+        !anyDuplicated(Well_annotation$WellID),
+        !anyNA(Well_annotation$Infinity_target),
+        !anyDuplicated(Well_annotation$Infinity_target),
+        all(
+            Well_annotation$Type %in%
+                c("Antibody", "Isotype", "Blank")
+        )
+    )
+    # --------------------------------------------------------
+    # 2. Inherit settings from QC1
+    # --------------------------------------------------------
+    GROUP_ORDER <-
+        Cell_number_QC$Settings$expected_groups$Group
+    if (is.null(min_cells)) {
+        min_cells <-
+            Cell_number_QC$Settings$min_cells
+    }
+    if (is.null(min_isotype_cells)) {
+        min_isotype_cells <-
+            Cell_number_QC$Settings$min_isotype_cells
+    }
+    if (is.null(colours)) {
+        colours <-
+            Cell_number_QC$Settings$colours
+    }
+    valid_count <- function(x) {
+        is.numeric(x) &&
+            length(x) == 1L &&
+            is.finite(x) &&
+            x >= 1 &&
+            x == floor(x)
+    }
+    stopifnot(
+        valid_count(min_cells),
+        valid_count(min_isotype_cells),
+        length(GROUP_ORDER) > 0L,
+        !anyNA(GROUP_ORDER),
+        !anyDuplicated(GROUP_ORDER),
+        all(is.finite(isotype_cutoffs)),
+        all(isotype_cutoffs >= 1),
+        all(isotype_cutoffs == floor(isotype_cutoffs))
+    )
+    isotype_cutoffs <- sort(
+        unique(c(
+            isotype_cutoffs,
+            min_isotype_cells
+        ))
+    )
+    group_colours <- setNames(
+        grDevices::hcl.colors(
+            length(GROUP_ORDER),
+            palette = "Dark 3"
+        ),
+        GROUP_ORDER
+    )
+    if (!is.null(colours)) {
+        stopifnot(
+            !is.null(names(colours)),
+            !anyDuplicated(names(colours))
+        )
+        shared_groups <- intersect(
+            names(colours),
+            GROUP_ORDER
+        )
+        group_colours[shared_groups] <-
+            colours[shared_groups]
+    }
+    # --------------------------------------------------------
+    # 3. Define QC colours
+    # --------------------------------------------------------
+    STATUS_COLORS <- c(
+        "Pass"                       = "#83B6A3",
+        "Missing FCS"                = "#D5D8DB",
+        "Missing group"              = "#E5B479",
+        "Read failed"                = "#AD5665",
+        "Empty"                      = "#B9C7D9",
+        "Technical QC failed"        = "#BE7183",
+        "Low cell number"            = "#D88999",
+        "Invalid control annotation" = "#8C7EB5",
+        "No exact isotype match"     = "#B0A0CB"
+    )
+    # --------------------------------------------------------
+    # 4. Retrieve well/group cell counts from QC1
+    # --------------------------------------------------------
+    Well_group_counts <-
+        Cell_number_QC$Well_group_counts
+    required_count_cols <- c(
+        "WellID",
+        "Group",
+        "Type",
+        "N_FCS",
+        "N_FCS_readable",
+        "N_Events_observed",
+        "N_Events_usable"
+    )
+    stopifnot(
+        all(
+            required_count_cols %in%
+                colnames(Well_group_counts)
+        ),
+        setequal(
+            Well_group_counts$WellID,
+            Well_annotation$WellID
+        ),
+        setequal(
+            Well_group_counts$Group,
+            GROUP_ORDER
+        ),
+        !anyDuplicated(
+            Well_group_counts[, c("WellID", "Group")]
+        ),
+        all(
+            Well_group_counts %>%
+                dplyr::count(WellID) %>%
+                dplyr::pull(n) == length(GROUP_ORDER)
+        ),
+        all(is.finite(Well_group_counts$N_Events_usable)),
+        all(Well_group_counts$N_Events_usable >= 0)
+    )
+    # --------------------------------------------------------
+    # 5. Re-evaluate cell QC using current thresholds
+    #
+    # This allows thresholds to be changed without
+    # rerunning QC1.
+    # --------------------------------------------------------
+    Well_group_QC <- Well_group_counts %>%
+        dplyr::filter(
+            Type %in% c("Antibody", "Isotype")
+        ) %>%
+        dplyr::mutate(
+            Required_min_cells = dplyr::if_else(
+                Type == "Antibody",
+                as.numeric(min_cells),
+                as.numeric(min_isotype_cells)
+            ),
+            Cell_QC_status = dplyr::case_when(
+                N_FCS == 0 ~
+                    "Missing FCS",
+                N_FCS_readable == 0 ~
+                    "Read failed",
+                N_FCS_readable == N_FCS &
+                    N_Events_observed == 0 ~
+                    "Empty",
+                N_Events_usable == 0 ~
+                    "Technical QC failed",
+                N_Events_usable <
+                    Required_min_cells ~
+                    "Low cell number",
+                TRUE ~
+                    "Pass"
+            ),
+            Cell_QC_pass =
+                Cell_QC_status == "Pass"
+        )
+    # --------------------------------------------------------
+    # 6. Summarize QC across all groups for each well
+    # --------------------------------------------------------
+    Well_cell_summary <- Well_group_QC %>%
+        dplyr::group_by(WellID) %>%
+        dplyr::summarise(
+            N_Expected_groups = dplyr::n(),
+            N_Groups_with_FCS = sum(
+                N_FCS > 0
+            ),
+            N_Groups_usable = sum(
+                N_Events_usable > 0
+            ),
+            N_Groups_pass = sum(
+                Cell_QC_pass
+            ),
+            N_Missing_groups = sum(
+                Cell_QC_status == "Missing FCS"
+            ),
+            N_Read_failed_groups = sum(
+                Cell_QC_status == "Read failed"
+            ),
+            N_Empty_groups = sum(
+                Cell_QC_status == "Empty"
+            ),
+            N_Technical_failed_groups = sum(
+                Cell_QC_status == "Technical QC failed"
+            ),
+            N_Low_cell_groups = sum(
+                Cell_QC_status == "Low cell number"
+            ),
+            N_FCS_total = sum(N_FCS),
+            N_Events_total = sum(
+                N_Events_usable
+            ),
+            Min_group_events = min(
+                N_Events_usable
+            ),
+            Max_group_events = max(
+                N_Events_usable
+            ),
+            Missing_groups = paste(
+                Group[Cell_QC_status == "Missing FCS"],
+                collapse = "; "
+            ),
+            Failed_groups = paste(
+                Group[!Cell_QC_pass],
+                collapse = "; "
+            ),
+            Own_QC_pass = all(
+                Cell_QC_pass
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Own_QC_status = dplyr::case_when(
+                N_FCS_total == 0 ~
+                    "Missing FCS",
+                N_Missing_groups > 0 ~
+                    "Missing group",
+                N_Read_failed_groups > 0 ~
+                    "Read failed",
+                N_Empty_groups > 0 ~
+                    "Empty",
+                N_Technical_failed_groups > 0 ~
+                    "Technical QC failed",
+                N_Low_cell_groups > 0 ~
+                    "Low cell number",
+                TRUE ~
+                    "Pass"
+            )
+        )
+    Well_QC <- Well_annotation %>%
+        tibble::as_tibble() %>%
+        dplyr::filter(
+            Type %in% c("Antibody", "Isotype")
+        ) %>%
+        dplyr::left_join(
+            Well_cell_summary,
+            by = "WellID"
+        )
+    stopifnot(
+        !anyNA(Well_QC$Own_QC_pass)
+    )
+    # --------------------------------------------------------
+    # 7. Extract all isotype controls
+    # --------------------------------------------------------
+    Isotype_controls <- Well_QC %>%
+        dplyr::filter(
+            Type == "Isotype"
+        ) %>%
+        dplyr::mutate(
+            Valid_reference =
+                !is.na(Isotype) &
+                nzchar(trimws(Isotype)) &
+                !is.na(Infinity_isotype) &
+                Infinity_isotype == Infinity_target &
+                !is.na(Isotype_WellID) &
+                Isotype_WellID == WellID,
+            Valid_reference = dplyr::coalesce(
+                Valid_reference,
+                FALSE
+            ),
+            Control_QC_pass =
+                Own_QC_pass &
+                Valid_reference,
+            Control_QC_status = dplyr::if_else(
+                Valid_reference,
+                Own_QC_status,
+                "Invalid control annotation"
+            )
+        )
+    # --------------------------------------------------------
+    # 8. Generate group-specific isotype QC
+    # --------------------------------------------------------
+    Isotype_group_QC <- Well_group_QC %>%
+        dplyr::filter(
+            Type == "Isotype"
+        ) %>%
+        dplyr::left_join(
+            Isotype_controls %>%
+                dplyr::select(
+                    WellID,
+                    Isotype,
+                    Infinity_target,
+                    Valid_reference,
+                    Control_QC_pass,
+                    Control_QC_status
+                ),
+            by = "WellID"
+        ) %>%
+        dplyr::arrange(
+            Plate,
+            Well,
+            Group
+        )
+    # --------------------------------------------------------
+    # 9. Generate wide-format isotype cell-count table
+    # --------------------------------------------------------
+    Isotype_counts_wide <- Isotype_group_QC %>%
+        dplyr::select(
+            WellID,
+            Group,
+            N_Events_usable
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Group,
+            values_from = N_Events_usable,
+            names_prefix = "N_",
+            values_fill = 0
+        )
+    Isotype_status_wide <- Isotype_group_QC %>%
+        dplyr::select(
+            WellID,
+            Group,
+            Cell_QC_status
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Group,
+            values_from = Cell_QC_status,
+            names_prefix = "Status_"
+        )
+    Isotype_overview <- Isotype_controls %>%
+        dplyr::left_join(
+            Isotype_counts_wide,
+            by = "WellID"
+        ) %>%
+        dplyr::left_join(
+            Isotype_status_wide,
+            by = "WellID"
+        )
+    # --------------------------------------------------------
+    # 10. Match each antibody to its exact isotype
+    # --------------------------------------------------------
+    Antibody_isotype_QC <- Well_QC %>%
+        dplyr::filter(
+            Type == "Antibody"
+        )
+    matched_idx <- match(
+        Antibody_isotype_QC$Infinity_isotype,
+        Isotype_controls$Infinity_target
+    )
+    # Confirm the assigned control matches both the
+    # manufacturer isotype and physical isotype well.
+    Exact_isotype_match <-
+        !is.na(matched_idx) &
+        !is.na(Antibody_isotype_QC$Isotype) &
+        !is.na(
+            Isotype_controls$Isotype[matched_idx]
+        ) &
+        Antibody_isotype_QC$Isotype ==
+            Isotype_controls$Isotype[matched_idx] &
+        !is.na(
+            Antibody_isotype_QC$Isotype_WellID
+        ) &
+        Antibody_isotype_QC$Isotype_WellID ==
+            Isotype_controls$WellID[matched_idx] &
+        Isotype_controls$Valid_reference[matched_idx]
+    Exact_isotype_match[
+        is.na(Exact_isotype_match)
+    ] <- FALSE
+    Antibody_isotype_QC$Exact_isotype_match <-
+        Exact_isotype_match
+    # --------------------------------------------------------
+    # 11. Extract QC information for matched controls
+    # --------------------------------------------------------
+    Antibody_isotype_QC$Isotype_min_group_events <-
+        Isotype_controls$Min_group_events[
+            matched_idx
+        ]
+    Antibody_isotype_QC$Isotype_total_events <-
+        Isotype_controls$N_Events_total[
+            matched_idx
+        ]
+    Antibody_isotype_QC$Isotype_missing_groups <-
+        Isotype_controls$Missing_groups[
+            matched_idx
+        ]
+    Antibody_isotype_QC$Isotype_failed_groups <-
+        Isotype_controls$Failed_groups[
+            matched_idx
+        ]
+    Antibody_isotype_QC$Isotype_QC_status <- ifelse(
+        Exact_isotype_match,
+        Isotype_controls$Control_QC_status[
+            matched_idx
+        ],
+        "No exact isotype match"
+    )
+    # Remove control measurements for invalid matches
+    Antibody_isotype_QC$Isotype_min_group_events[
+        !Exact_isotype_match
+    ] <- NA_real_
+    Antibody_isotype_QC$Isotype_total_events[
+        !Exact_isotype_match
+    ] <- NA_real_
+    Antibody_isotype_QC$Isotype_missing_groups[
+        !Exact_isotype_match
+    ] <- NA_character_
+    Antibody_isotype_QC$Isotype_failed_groups[
+        !Exact_isotype_match
+    ] <- NA_character_
+    # --------------------------------------------------------
+    # 12. Evaluate combined antibody/isotype QC
+    # --------------------------------------------------------
+    Antibody_isotype_QC <- Antibody_isotype_QC %>%
+        dplyr::mutate(
+            Isotype_QC_pass =
+                Exact_isotype_match &
+                Isotype_QC_status %in% "Pass",
+            Combined_QC_pass =
+                Own_QC_pass &
+                Isotype_QC_pass,
+            Lost_due_to_isotype =
+                Own_QC_pass &
+                !Isotype_QC_pass,
+            Combined_QC_status = dplyr::case_when(
+                !Own_QC_pass ~
+                    "Antibody cell QC failed",
+                !Exact_isotype_match ~
+                    "No exact isotype match",
+                !Isotype_QC_pass ~
+                    "Matched isotype failed QC",
+                TRUE ~
+                    "Pass"
+            )
+        )
+    # --------------------------------------------------------
+    # 13. Determine the impact of each isotype control
+    # --------------------------------------------------------
+    Isotype_impact <- Antibody_isotype_QC %>%
+        dplyr::filter(
+            Exact_isotype_match
+        ) %>%
+        dplyr::group_by(
+            Isotype_WellID
+        ) %>%
+        dplyr::summarise(
+            N_Associated_antibodies = dplyr::n(),
+            N_Antibodies_cell_pass = sum(
+                Own_QC_pass
+            ),
+            N_Antibodies_cell_failed = sum(
+                !Own_QC_pass
+            ),
+            N_Antibodies_lost = sum(
+                Lost_due_to_isotype
+            ),
+            N_Antibodies_retained = sum(
+                Combined_QC_pass
+            ),
+            Associated_markers = paste(
+                unique(Marker),
+                collapse = "; "
+            ),
+            Lost_markers = paste(
+                unique(Marker[Lost_due_to_isotype]),
+                collapse = "; "
+            ),
+            .groups = "drop"
+        )
+    Isotype_overview <- Isotype_overview %>%
+        dplyr::left_join(
+            Isotype_impact,
+            by = c(
+                "WellID" = "Isotype_WellID"
+            )
+        ) %>%
+        dplyr::mutate(
+            dplyr::across(
+                dplyr::starts_with("N_Antibodies"),
+                ~ tidyr::replace_na(.x, 0L)
+            ),
+            N_Associated_antibodies = tidyr::replace_na(
+                N_Associated_antibodies,
+                0L
+            ),
+            Associated_markers = tidyr::replace_na(
+                Associated_markers,
+                ""
+            ),
+            Lost_markers = tidyr::replace_na(
+                Lost_markers,
+                ""
+            )
+        ) %>%
+        dplyr::arrange(
+            dplyr::desc(N_Antibodies_lost),
+            Plate,
+            Well
+        )
+    # --------------------------------------------------------
+    # 14. Generate missing and failed isotype reports
+    # --------------------------------------------------------
+    Missing_isotypes <- Isotype_overview %>%
+        dplyr::filter(
+            N_FCS_total == 0
+        )
+    Partially_missing_isotypes <- Isotype_overview %>%
+        dplyr::filter(
+            N_Groups_with_FCS > 0,
+            N_Missing_groups > 0
+        )
+    Missing_isotype_groups <- Isotype_group_QC %>%
+        dplyr::filter(
+            Cell_QC_status == "Missing FCS"
+        )
+    Low_cell_isotype_groups <- Isotype_group_QC %>%
+        dplyr::filter(
+            Cell_QC_status == "Low cell number"
+        )
+    Failed_isotypes <- Isotype_overview %>%
+        dplyr::filter(
+            !Control_QC_pass
+        )
+    Available_isotypes <- Isotype_overview %>%
+        dplyr::filter(
+            Control_QC_pass
+        )
+    Antibodies_without_exact_isotype <-
+        Antibody_isotype_QC %>%
+        dplyr::filter(
+            !Exact_isotype_match
+        )
+    Antibodies_lost_due_to_isotype <-
+        Antibody_isotype_QC %>%
+        dplyr::filter(
+            Lost_due_to_isotype
+        )
+    Antibodies_with_failed_matched_isotype <-
+        Antibody_isotype_QC %>%
+        dplyr::filter(
+            Exact_isotype_match,
+            Own_QC_pass,
+            !Isotype_QC_pass
+        )
+    # --------------------------------------------------------
+    # 15. Overall isotype QC summary
+    # --------------------------------------------------------
+    Overall_summary <- tibble::tibble(
+        N_Expected_isotypes =
+            nrow(Isotype_overview),
+        N_Isotypes_with_FCS =
+            sum(Isotype_overview$N_FCS_total > 0),
+        N_Missing_isotypes =
+            nrow(Missing_isotypes),
+        N_Partially_missing_isotypes =
+            nrow(Partially_missing_isotypes),
+        N_Isotypes_pass =
+            sum(Isotype_overview$Control_QC_pass),
+        N_Isotypes_failed =
+            sum(!Isotype_overview$Control_QC_pass),
+        N_Expected_antibodies =
+            nrow(Antibody_isotype_QC),
+        N_Antibodies_cell_pass =
+            sum(Antibody_isotype_QC$Own_QC_pass),
+        N_Antibodies_without_exact_isotype =
+            nrow(Antibodies_without_exact_isotype),
+        N_Cell_pass_without_exact_isotype =
+            sum(
+                Antibody_isotype_QC$Own_QC_pass &
+                !Antibody_isotype_QC$Exact_isotype_match
+            ),
+        N_Cell_pass_with_failed_isotype =
+            nrow(Antibodies_with_failed_matched_isotype),
+        N_Antibodies_lost_due_to_isotype =
+            nrow(Antibodies_lost_due_to_isotype),
+        N_Antibodies_combined_pass =
+            sum(Antibody_isotype_QC$Combined_QC_pass)
+    )
+    # --------------------------------------------------------
+    # 16. Group-specific isotype availability summary
+    # --------------------------------------------------------
+    Group_summary <- Isotype_group_QC %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Expected_isotypes = dplyr::n(),
+            N_With_FCS = sum(
+                N_FCS > 0
+            ),
+            N_With_usable_cells = sum(
+                N_Events_usable > 0
+            ),
+            N_Missing = sum(
+                Cell_QC_status == "Missing FCS"
+            ),
+            N_Low_cells = sum(
+                Cell_QC_status == "Low cell number"
+            ),
+            N_Pass = sum(
+                Cell_QC_pass & Valid_reference
+            ),
+            Total_cells = sum(
+                N_Events_usable
+            ),
+            Median_cells = median(
+                N_Events_usable
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        ) %>%
+        dplyr::arrange(Group)
+    # --------------------------------------------------------
+    # 17. Evaluate different isotype cell-number thresholds
+    #
+    # Keep antibody cell-number threshold fixed.
+    # --------------------------------------------------------
+    Cutoff_summary <- purrr::map_dfr(
+        isotype_cutoffs,
+        function(cutoff) {
+            control_pass <-
+                Isotype_controls$Valid_reference &
+                Isotype_controls$Min_group_events >=
+                    cutoff
+            antibody_isotype_pass <-
+                Antibody_isotype_QC$Exact_isotype_match &
+                dplyr::coalesce(
+                    Antibody_isotype_QC$Isotype_min_group_events >=
+                        cutoff,
+                    FALSE
+                )
+            antibody_retained <-
+                Antibody_isotype_QC$Own_QC_pass &
+                antibody_isotype_pass
+            n_antibody_cell_pass <- sum(
+                Antibody_isotype_QC$Own_QC_pass
+            )
+            n_retained <- sum(
+                antibody_retained
+            )
+            tibble::tibble(
+                Min_antibody_cells = min_cells,
+                Min_isotype_cells = cutoff,
+                N_Isotypes_pass = sum(
+                    control_pass
+                ),
+                N_Antibodies_cell_pass =
+                    n_antibody_cell_pass,
+                N_Antibodies_retained =
+                    n_retained,
+                N_Antibodies_lost =
+                    n_antibody_cell_pass -
+                    n_retained,
+                N_Isotypes_required = dplyr::n_distinct(
+                    Antibody_isotype_QC$Infinity_isotype[
+                        antibody_retained
+                    ]
+                ),
+                Retention_pct = if (
+                    n_antibody_cell_pass > 0
+                ) {
+                    100 * n_retained /
+                        n_antibody_cell_pass
+                } else {
+                    NA_real_
+                }
+            )
+        }
+    )
+    # Confirm sensitivity calculations agree with current QC
+    stopifnot(
+        sum(Antibody_isotype_QC$Combined_QC_pass) ==
+            Cutoff_summary$N_Antibodies_retained[
+                Cutoff_summary$Min_isotype_cells ==
+                    min_isotype_cells
+            ],
+        sum(Antibody_isotype_QC$Own_QC_pass) ==
+            sum(Antibody_isotype_QC$Combined_QC_pass) +
+            sum(Antibody_isotype_QC$Lost_due_to_isotype)
+    )
+    # --------------------------------------------------------
+    # 18. Prepare plot labels
+    # --------------------------------------------------------
+    Isotype_labels <- Isotype_overview %>%
+        dplyr::mutate(
+            Label = if (show_clone) {
+                paste0(
+                    Isotype,
+                    ifelse(
+                        is.na(Clone),
+                        "",
+                        paste0(" (", Clone, ")")
+                    ),
+                    " | ",
+                    WellID
+                )
+            } else {
+                paste0(
+                    Isotype,
+                    " | ",
+                    WellID
+                )
+            }
+        ) %>%
+        dplyr::select(
+            WellID,
+            Label
+        )
+    LABEL_ORDER <- rev(
+        Isotype_labels$Label
+    )
+    plot_group_df <- Isotype_group_QC %>%
+        dplyr::left_join(
+            Isotype_labels,
+            by = "WellID"
+        ) %>%
+        dplyr::mutate(
+            Label = factor(
+                Label,
+                levels = LABEL_ORDER
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    # --------------------------------------------------------
+    # 19. Plot 1: cell numbers per isotype and group
+    # --------------------------------------------------------
+    p_isotype_counts <- NULL
+    if (nrow(plot_group_df) > 0L) {
+        p_isotype_counts <- ggplot2::ggplot(
+            plot_group_df,
+            ggplot2::aes(
+                x = N_Events_usable,
+                y = Label,
+                fill = Group
+            )
+        ) +
+            ggplot2::geom_col(
+                width = 0.65,
+                colour = "#333333",
+                linewidth = 0.25
+            ) +
+            ggplot2::geom_vline(
+                xintercept = min_isotype_cells,
+                colour = "#B74758",
+                linetype = "dashed",
+                linewidth = 0.5
+            ) +
+            ggplot2::geom_text(
+                ggplot2::aes(label = N_Events_usable),
+                hjust = -0.15,
+                size = 3.3
+            ) +
+            ggplot2::facet_wrap(
+                ~ Group,
+                nrow = 1,
+                scales = "free_x"
+            ) +
+            ggplot2::scale_fill_manual(
+                values = group_colours
+            ) +
+            ggplot2::scale_x_continuous(
+                limits = c(0, NA),
+                expand = ggplot2::expansion(
+                    mult = c(0, 0.18)
+                )
+            ) +
+            ggplot2::labs(
+                x = "Usable cells per isotype well",
+                y = NULL,
+                title = "Isotype-control cell numbers",
+                subtitle = paste0(
+                    "Minimum ",
+                    min_isotype_cells,
+                    " cells per group"
+                )
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none",
+                axis.text.y = ggplot2::element_text(size = 9)
+            )
+    }
+    # --------------------------------------------------------
+    # 20. Plot 2: isotype availability heatmap
+    # --------------------------------------------------------
+    p_isotype_availability <- NULL
+    if (nrow(plot_group_df) > 0L) {
+        p_isotype_availability <- plot_group_df %>%
+            dplyr::mutate(
+                Plot_status = dplyr::if_else(
+                    Valid_reference,
+                    Cell_QC_status,
+                    "Invalid control annotation"
+                ),
+                Tile_label = dplyr::case_when(
+                    Plot_status == "Missing FCS" ~
+                        "Missing",
+                    Plot_status == "Read failed" ~
+                        "Failed",
+                    Plot_status == "Technical QC failed" ~
+                        "QC fail",
+                    Plot_status == "Invalid control annotation" ~
+                        "Invalid",
+                    TRUE ~
+                        as.character(N_Events_usable)
+                )
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Group,
+                    y = Label,
+                    fill = Plot_status
+                )
+            ) +
+            ggplot2::geom_tile(
+                colour = "white",
+                linewidth = 0.7,
+                width = 0.95,
+                height = 0.95
+            ) +
+            ggplot2::geom_text(
+                ggplot2::aes(label = Tile_label),
+                size = 3.5
+            ) +
+            ggplot2::scale_fill_manual(
+                values = STATUS_COLORS
+            ) +
+            ggplot2::scale_x_discrete(
+                position = "top"
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = NULL,
+                title = "Isotype-control availability"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                axis.line = ggplot2::element_blank(),
+                axis.ticks = ggplot2::element_blank(),
+                legend.position = "right",
+                axis.text.y = ggplot2::element_text(size = 9)
+            )
+    }
+    # --------------------------------------------------------
+    # 21. Plot 3: impact on antibody retention
+    # --------------------------------------------------------
+    IMPACT_COLORS <- c(
+        "Retained" =
+            "#69A9A4",
+        "Lost due to isotype" =
+            "#D87A91",
+        "Antibody cell QC failed" =
+            "#D5D8DB"
+    )
+    Impact_plot_data <- Isotype_overview %>%
+        dplyr::left_join(
+            Isotype_labels,
+            by = "WellID"
+        ) %>%
+        dplyr::select(
+            WellID,
+            Label,
+            N_Antibodies_retained,
+            N_Antibodies_lost,
+            N_Antibodies_cell_failed
+        ) %>%
+        tidyr::pivot_longer(
+            cols = dplyr::starts_with("N_Antibodies"),
+            names_to = "Outcome",
+            values_to = "N_Antibodies"
+        ) %>%
+        dplyr::mutate(
+            Outcome = dplyr::recode(
+                Outcome,
+                N_Antibodies_retained =
+                    "Retained",
+                N_Antibodies_lost =
+                    "Lost due to isotype",
+                N_Antibodies_cell_failed =
+                    "Antibody cell QC failed"
+            ),
+            Outcome = factor(
+                Outcome,
+                levels = names(IMPACT_COLORS)
+            ),
+            Label = factor(
+                Label,
+                levels = LABEL_ORDER
+            )
+        )
+    p_isotype_impact <- NULL
+    if (nrow(Impact_plot_data) > 0L) {
+        p_isotype_impact <- ggplot2::ggplot(
+            Impact_plot_data,
+            ggplot2::aes(
+                x = N_Antibodies,
+                y = Label,
+                fill = Outcome
+            )
+        ) +
+            ggplot2::geom_col(
+                width = 0.7,
+                colour = "white",
+                linewidth = 0.3
+            ) +
+            ggplot2::geom_text(
+                ggplot2::aes(
+                    label = ifelse(
+                        N_Antibodies > 0,
+                        N_Antibodies,
+                        ""
+                    )
+                ),
+                position = ggplot2::position_stack(
+                    vjust = 0.5
+                ),
+                size = 3.3
+            ) +
+            ggplot2::scale_fill_manual(
+                values = IMPACT_COLORS
+            ) +
+            ggplot2::scale_x_continuous(
+                limits = c(0, NA),
+                expand = ggplot2::expansion(
+                    mult = c(0, 0.05)
+                )
+            ) +
+            ggplot2::labs(
+                x = "Number of associated antibody wells",
+                y = NULL,
+                title = "Impact of isotype availability",
+                subtitle = "Antibodies with exact manufacturer isotype matches"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "top",
+                axis.text.y = ggplot2::element_text(size = 9)
+            )
+    }
+    # --------------------------------------------------------
+    # 22. Plot 4: isotype threshold sensitivity
+    # --------------------------------------------------------
+    p_isotype_cutoff <- Cutoff_summary %>%
+        dplyr::select(
+            Min_isotype_cells,
+            N_Antibodies_cell_pass,
+            N_Antibodies_retained
+        ) %>%
+        tidyr::pivot_longer(
+            cols = -Min_isotype_cells,
+            names_to = "Category",
+            values_to = "N_Antibodies"
+        ) %>%
+        dplyr::mutate(
+            Category = dplyr::recode(
+                Category,
+                N_Antibodies_cell_pass =
+                    "Antibody cell QC",
+                N_Antibodies_retained =
+                    "Antibody + isotype QC"
+            )
+        ) %>%
+        ggplot2::ggplot(
+            ggplot2::aes(
+                x = Min_isotype_cells,
+                y = N_Antibodies,
+                colour = Category
+            )
+        ) +
+        ggplot2::geom_line(linewidth = 0.8) +
+        ggplot2::geom_point(size = 2.5) +
+        ggplot2::geom_text(
+            data = function(x) {
+                dplyr::filter(
+                    x,
+                    Category == "Antibody + isotype QC"
+                )
+            },
+            ggplot2::aes(label = N_Antibodies),
+            vjust = -0.8,
+            size = 3,
+            show.legend = FALSE
+        ) +
+        ggplot2::geom_vline(
+            xintercept = min_isotype_cells,
+            colour = "grey50",
+            linetype = "dashed"
+        ) +
+        ggplot2::scale_colour_manual(
+            values = c(
+                "Antibody cell QC" =
+                    "#8C96C6",
+                "Antibody + isotype QC" =
+                    "#69A9A4"
+            )
+        ) +
+        ggplot2::scale_x_continuous(
+            breaks = isotype_cutoffs
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, NA),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.15)
+            )
+        ) +
+        ggplot2::labs(
+            x = "Minimum isotype cells per group",
+            y = "Number of retained antibodies",
+            title = "Isotype cell-number cutoff sensitivity",
+            subtitle = paste0(
+                "Antibody cutoff fixed at ",
+                min_cells,
+                " cells per group"
+            )
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            axis.text.x = ggplot2::element_text(
+                angle = 45,
+                hjust = 1
+            )
+        )
+    # --------------------------------------------------------
+    # 23. Plot 5: number of retained isotype controls
+    # --------------------------------------------------------
+    p_isotype_retention <- ggplot2::ggplot(
+        Cutoff_summary,
+        ggplot2::aes(
+            x = Min_isotype_cells,
+            y = N_Isotypes_pass
+        )
+    ) +
+        ggplot2::geom_line(
+            colour = "#69A9A4",
+            linewidth = 0.8
+        ) +
+        ggplot2::geom_point(
+            colour = "#69A9A4",
+            size = 2.5
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = N_Isotypes_pass),
+            vjust = -0.8,
+            size = 3.5
+        ) +
+        ggplot2::geom_vline(
+            xintercept = min_isotype_cells,
+            colour = "grey50",
+            linetype = "dashed"
+        ) +
+        ggplot2::scale_x_continuous(
+            breaks = isotype_cutoffs
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, NA),
+            breaks = scales::breaks_width(1),
+            expand = ggplot2::expansion(
+                mult = c(0, 0.15)
+            )
+        ) +
+        ggplot2::labs(
+            x = "Minimum isotype cells per group",
+            y = "Number of usable isotype controls",
+            title = "Isotype-control retention"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            axis.text.x = ggplot2::element_text(
+                angle = 45,
+                hjust = 1
+            )
+        )
+    # --------------------------------------------------------
+    # 24. Print QC summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n")
+        cat("========================================\n")
+        cat("QC3: Isotype availability\n")
+        cat("========================================\n")
+        cat(
+            "Biological groups:",
+            paste(GROUP_ORDER, collapse = ", "),
+            "\n"
+        )
+        cat(
+            "Antibody cutoff:",
+            min_cells,
+            "cells per group\n"
+        )
+        cat(
+            "Isotype cutoff:",
+            min_isotype_cells,
+            "cells per group\n"
+        )
+        cat("\nOverall summary:\n")
+        print(
+            t(as.data.frame(Overall_summary)),
+            quote = FALSE
+        )
+        cat("\nGroup-specific isotype availability:\n")
+        print(
+            as.data.frame(Group_summary),
+            row.names = FALSE
+        )
+        cat("\nIsotype-control overview:\n")
+        overview_cols <- c(
+            "WellID",
+            "Isotype",
+            "Clone",
+            paste0("N_", GROUP_ORDER),
+            "Control_QC_status",
+            "N_Associated_antibodies",
+            "N_Antibodies_lost",
+            "N_Antibodies_retained"
+        )
+        print(
+            Isotype_overview %>%
+                dplyr::select(
+                    dplyr::any_of(overview_cols)
+                ) %>%
+                as.data.frame(),
+            row.names = FALSE
+        )
+        if (nrow(Missing_isotypes) > 0L) {
+            cat("\nCompletely missing isotype controls:\n")
+            print(
+                Missing_isotypes %>%
+                    dplyr::select(
+                        WellID,
+                        Isotype,
+                        Clone,
+                        N_Associated_antibodies,
+                        N_Antibodies_lost
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        if (nrow(Failed_isotypes) > 0L) {
+            cat("\nIsotype controls failing QC:\n")
+            print(
+                Failed_isotypes %>%
+                    dplyr::select(
+                        WellID,
+                        Isotype,
+                        Clone,
+                        Min_group_events,
+                        Failed_groups,
+                        Control_QC_status,
+                        N_Antibodies_lost
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        if (nrow(Antibodies_without_exact_isotype) > 0L) {
+            cat("\nAntibodies without exact isotype matches:\n")
+            print(
+                Antibodies_without_exact_isotype %>%
+                    dplyr::select(
+                        WellID,
+                        Marker,
+                        Clone,
+                        Isotype,
+                        Isotype_match_status,
+                        Own_QC_pass
+                    ) %>%
+                    as.data.frame(),
+                row.names = FALSE
+            )
+        }
+        cat("\nIsotype cutoff sensitivity:\n")
+        print(
+            as.data.frame(Cutoff_summary),
+            row.names = FALSE
+        )
+        cat("========================================\n")
+    }
+    # --------------------------------------------------------
+    # 25. Return all QC results
+    # --------------------------------------------------------
+    return(list(
+        Overall_summary =
+            Overall_summary,
+        Group_summary =
+            Group_summary,
+        Isotype_overview =
+            Isotype_overview,
+        Isotype_group_QC =
+            Isotype_group_QC,
+        Isotype_impact =
+            Isotype_impact,
+        Antibody_isotype_QC =
+            Antibody_isotype_QC,
+        Missing_isotypes =
+            Missing_isotypes,
+        Partially_missing_isotypes =
+            Partially_missing_isotypes,
+        Missing_isotype_groups =
+            Missing_isotype_groups,
+        Low_cell_isotype_groups =
+            Low_cell_isotype_groups,
+        Failed_isotypes =
+            Failed_isotypes,
+        Available_isotypes =
+            Available_isotypes,
+        Antibodies_without_exact_isotype =
+            Antibodies_without_exact_isotype,
+        Antibodies_lost_due_to_isotype =
+            Antibodies_lost_due_to_isotype,
+        Antibodies_with_failed_matched_isotype =
+            Antibodies_with_failed_matched_isotype,
+        Cutoff_summary =
+            Cutoff_summary,
+        plots = list(
+            Isotype_counts =
+                p_isotype_counts,
+            Isotype_availability =
+                p_isotype_availability,
+            Isotype_impact =
+                p_isotype_impact,
+            Isotype_cutoff =
+                p_isotype_cutoff,
+            Isotype_retention =
+                p_isotype_retention
+        ),
+        Settings = list(
+            expected_groups = GROUP_ORDER,
+            min_cells = min_cells,
+            min_isotype_cells = min_isotype_cells,
+            isotype_cutoffs = isotype_cutoffs,
+            colours = group_colours,
+            show_clone = show_clone
+        )
+    ))
+}
+
+
+# ============================================================
+# QC4: fluorescence background and isotype adjustment
+# ============================================================
+
+#' QC4: fluorescence background and isotype adjustment
+#'
+#' @description Requires dplyr, tidyr, tibble, purrr, ggplot2, ggridges and flowCore when
+#'   FCS_data is supplied. Uses technically usable files, retaining low-cell wells for
+#'   descriptive QC. Metadata-only medians are unweighted medians of file medians and may differ
+#'   from pooled-cell medians. Ridgelines represent distributions of well medians, not
+#'   individual-cell distributions; singleton groups are points and no density is fitted.
+#'   Across-blank-well and within-blank-well Spearman associations are descriptive threshold
+#'   flags, not significance tests. Isotype-adjusted arcsinh expression is asinh(antibody
+#'   median/cofactor) minus asinh(isotype median/cofactor); it is not the arcsinh of a raw
+#'   difference. Pair_group_pass is per-group cell adequacy; Combined_QC_pass additionally
+#'   requires all-group QC3 retention. Two-group differences use the second expected group minus
+#'   the first. No files are written and original flowFrames are unchanged.
+#' @param Cell_number_QC List from qc_cell_number(), including File_QC with File_usable, FileID,
+#'   Group, WellID, N_Events and Median_<channel> columns, Well_group_counts and Settings. At
+#'   least one technically usable FCS file is required.
+#' @param Isotype_QC List from qc_isotype_availability(), including Antibody_isotype_QC,
+#'   Isotype_overview and Settings. Expected groups must agree with QC1; effective cell
+#'   thresholds are inherited from this object.
+#' @param FCS_data NULL (default) summarizes the available per-file median columns without
+#'   accessing events. Supply the FileID-named flowFrame list from get_fcs_data() for exact
+#'   pooled-cell medians, within-well IQRs and cellular blank-well correlations. Events and
+#'   channels must agree with QC1 metadata.
+#' @param exploratory_channel Character scalar naming the channel used for background and
+#'   isotype comparisons; default "PE-A".
+#' @param channels NULL (default) selects all Median_<channel> metadata columns. Otherwise a
+#'   character vector of at least two available channel names including exploratory_channel.
+#'   Selected channels must also exist in every supplied usable flowFrame.
+#' @param cofactor Positive finite numeric scalar; default 150. Transform well medians using
+#'   asinh(median / cofactor). Applied only to returned summaries; original events are
+#'   unchanged.
+#' @param background_cor_cutoff Numeric scalar from 0 to 1; default 0.7. Flag background
+#'   associations when the absolute Spearman correlation meets this threshold.
+#' @param min_correlation_wells Integer scalar at least 3; default 5. Minimum finite blank-well
+#'   pairs for across-well correlation and minimum evaluable wells for a within-well summary
+#'   flag.
+#' @param min_correlation_cells Integer scalar at least 3; default 30. Minimum paired finite
+#'   cells for each within-blank-well Spearman correlation; used only with FCS_data.
+#' @param colours NULL (default) inherits QC1 group colours; otherwise a uniquely named vector
+#'   of group colours. Unspecified groups keep Dark 3 HCL colours.
+#' @param show_points Logical scalar; default TRUE. Add jittered points to the isotype-adjusted
+#'   signal plot.
+#' @param ridge_scale Positive numeric scalar; default 0.90. Maximum displayed ridge height,
+#'   normalized within each channel.
+#' @param ridge_alpha Numeric scalar from 0 to 1; default 0.40. Ridgeline fill opacity.
+#' @param ridge_bw_adjust Positive numeric scalar; default 0.8. Multiplier for a common density
+#'   bandwidth calculated per channel across groups and well types.
+#' @param ridge_ncol Positive integer scalar; default 4. Number of columns in the all-channel
+#'   ridgeline facets.
+#' @param ridge_show_median Logical scalar; default TRUE. Draw median ticks for group/type
+#'   distributions.
+#' @param ridge_type_order Character vector containing Blank, Isotype and Antibody exactly once;
+#'   default c("Blank", "Isotype", "Antibody"). Sets vertical ridge order.
+#' @param verbose Logical scalar; default TRUE. Print progress, fluorescence summaries,
+#'   associations and ridgeline sample sizes.
+#' @return A named list containing:
+#' \describe{
+#' \item{Overall_summary}{One-row median method, usable-file/well/channel counts, control
+#'   availability and direction-reversal totals.}
+#' \item{Well_expression}{One row per usable well/group/channel: counts, raw and arcsinh median,
+#'   median method, finite-cell count, cellular IQR and constant-channel flag. Cellular
+#'   diagnostics are NA in metadata-only mode.}
+#' \item{Exploratory_expression}{Well_expression restricted to the exploratory channel.}
+#' \item{Fluorescence_summary}{Exploratory-channel well counts, cell totals, medians and
+#'   between-well IQRs by group/type.}
+#' \item{Channel_summary}{Group/type/channel medians, between-well IQRs, median cellular IQR and
+#'   constant-channel counts.}
+#' \item{Blank_expression}{Exploratory-channel rows for usable blank wells.}
+#' \item{Isotype_expression}{Exploratory-channel control rows joined to QC3 annotations,
+#'   validity and impact counts.}
+#' \item{Antibody_expression}{Exploratory-channel rows for usable antibody wells.}
+#' \item{Blank_well_correlations}{Across-well Spearman correlations between exploratory and
+#'   other channel medians, finite pair counts and association flags by group/channel.}
+#' \item{Blank_cell_correlations}{Per-blank-well/group/channel cellular Spearman correlations
+#'   and paired-cell counts; empty in metadata-only mode.}
+#' \item{Blank_cell_cor_summary}{Group/channel summaries of cellular blank-well correlations,
+#'   evaluable-well counts, median rho and absolute rho, IQR, high-correlation fraction and
+#'   flags.}
+#' \item{Background_correlations}{Combined across-well and within-well summaries with Analysis,
+#'   N_Wells, Rho and Background_associated.}
+#' \item{Background_associated_channels}{Rows of Background_correlations meeting association
+#'   criteria.}
+#' \item{Isotype_adjusted_expression}{Per-antibody/group raw and arcsinh antibody/control
+#'   medians, differences, cell counts, exact-match/usable-control flags, Pair_group_pass and
+#'   Expression_status.}
+#' \item{Adjusted_expression_summary}{Group counts of matched controls, adequate pairs, finite
+#'   adjusted signals and above/below-isotype signals, plus median adjusted arcsinh expression.}
+#' \item{Group_comparison}{For exactly two groups, per-antibody raw/adjusted second-minus-first
+#'   differences, control differences, pass flags and direction changes; NULL otherwise.}
+#' \item{Reversed_markers}{Both-group-pass, combined-QC-pass antibody wells reversing direction
+#'   after adjustment; NULL unless exactly two groups.}
+#' \item{Ridgeline_summary}{Group/type/channel well support, finite counts, median arcsinh
+#'   signal and density-support flags; 2--4 finite wells is low density support; fewer than two has no fitted density.}
+#' \item{plots}{Named ggplot list: Exploratory_fluorescence, All_channels, Isotype_background,
+#'   Background_correlations, Blank_cell_correlations, Isotype_adjusted_signal and
+#'   Raw_vs_adjusted. Plots without evaluable data may be NULL.}
+#' \item{Settings}{Effective exploratory/selected channels, cofactor, expected groups, inherited
+#'   cell thresholds, correlation cutoffs, use_pooled_cells, resolved colours and all ridge
+#'   settings.}
+#' }
+#' @examples
+#' \dontrun{
+#' Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC, FCS_data = FCS_data, exploratory_channel = "PE-A")
+#' Fluorescence_QC$Background_associated_channels
+#' print(Fluorescence_QC$plots$All_channels)
+#' }
+qc_fluorescence <- function(
+    Cell_number_QC,
+    Isotype_QC,
+    FCS_data = NULL,
+    exploratory_channel = "PE-A",
+    channels = NULL,
+    cofactor = 150,
+    background_cor_cutoff = 0.7,
+    min_correlation_wells = 5L,
+    min_correlation_cells = 30L,
+    colours = NULL,
+    show_points = TRUE,
+    # Ridgeline plotting parameters
+    ridge_scale = 0.90,
+    ridge_alpha = 0.40,
+    ridge_bw_adjust = 0.8,
+    ridge_ncol = 4L,
+    ridge_show_median = TRUE,
+    ridge_type_order = c("Blank", "Isotype", "Antibody"),
+    verbose = TRUE
+) {
+    # Local dependency resolution keeps source() sufficient for callers.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("purrr", quietly = TRUE)) stop("The purrr package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Validate inputs
+    # --------------------------------------------------------
+    if (!requireNamespace("ggridges", quietly = TRUE)) {
+        stop("The ggridges package is required.")
+    }
+    if (
+        !is.null(FCS_data) &&
+        !requireNamespace("flowCore", quietly = TRUE)
+    ) {
+        stop("The flowCore package is required.")
+    }
+    stopifnot(
+        !is.null(Cell_number_QC$File_QC),
+        !is.null(Cell_number_QC$Well_group_counts),
+        !is.null(Cell_number_QC$Settings),
+        !is.null(Isotype_QC$Antibody_isotype_QC),
+        !is.null(Isotype_QC$Isotype_overview),
+        length(cofactor) == 1L,
+        is.finite(cofactor),
+        cofactor > 0,
+        background_cor_cutoff >= 0,
+        background_cor_cutoff <= 1,
+        min_correlation_wells >= 3L,
+        min_correlation_cells >= 3L,
+        ridge_scale > 0,
+        ridge_alpha >= 0,
+        ridge_alpha <= 1,
+        ridge_bw_adjust > 0,
+        ridge_ncol >= 1L,
+        !anyDuplicated(ridge_type_order),
+        setequal(
+            ridge_type_order,
+            c("Blank", "Isotype", "Antibody")
+        )
+    )
+    GROUP_ORDER <-
+        Cell_number_QC$Settings$expected_groups$Group
+    TYPE_ORDER <- c(
+        "Blank",
+        "Isotype",
+        "Antibody"
+    )
+    min_cells <-
+        Isotype_QC$Settings$min_cells
+    min_isotype_cells <-
+        Isotype_QC$Settings$min_isotype_cells
+    stopifnot(
+        length(GROUP_ORDER) > 0L,
+        !anyNA(GROUP_ORDER),
+        !anyDuplicated(GROUP_ORDER),
+        setequal(
+            GROUP_ORDER,
+            Isotype_QC$Settings$expected_groups
+        )
+    )
+    use_pooled_cells <- !is.null(FCS_data)
+    # --------------------------------------------------------
+    # 2. Define group colours
+    # --------------------------------------------------------
+    if (is.null(colours)) {
+        colours <-
+            Cell_number_QC$Settings$colours
+    }
+    group_colours <- setNames(
+        grDevices::hcl.colors(
+            length(GROUP_ORDER),
+            palette = "Dark 3"
+        ),
+        GROUP_ORDER
+    )
+    if (!is.null(colours)) {
+        stopifnot(
+            !is.null(names(colours)),
+            !anyDuplicated(names(colours))
+        )
+        shared_groups <- intersect(
+            names(colours),
+            GROUP_ORDER
+        )
+        group_colours[shared_groups] <-
+            colours[shared_groups]
+    }
+    # --------------------------------------------------------
+    # 3. ASCII-safe plotting labels
+    #
+    # Only modify graphical labels.
+    # Preserve original antibody and isotype annotations.
+    # --------------------------------------------------------
+    label_fun <- function(x) {
+        if (exists(
+            "clean_plot_label",
+            mode = "function"
+        )) {
+            return(clean_plot_label(x))
+        }
+        x <- enc2utf8(as.character(x))
+        # Construct Unicode lookup names at runtime so source() also works
+        # without encoding warnings under Windows native non-UTF-8 locales.
+        replacements <- setNames(
+            c("alpha", "beta", "gamma", "delta", "epsilon", "kappa", "lambda",
+              "mu", "theta", "sigma", "omega", "-", "-", "-"),
+            vapply(c(0x03B1, 0x03B2, 0x03B3, 0x03B4, 0x03B5, 0x03BA,
+                     0x03BB, 0x03BC, 0x03B8, 0x03C3, 0x03C9, 0x2013,
+                     0x2014, 0x2212), intToUtf8, character(1))
+        )
+        for (i in seq_along(replacements)) {
+            x <- gsub(
+                names(replacements)[i],
+                unname(replacements[i]),
+                x,
+                fixed = TRUE
+            )
+        }
+        return(x)
+    }
+    # --------------------------------------------------------
+    # 4. Identify available acquisition channels
+    # --------------------------------------------------------
+    median_columns <- grep(
+        "^Median_",
+        colnames(Cell_number_QC$File_QC),
+        value = TRUE
+    )
+    available_channels <- sub(
+        "^Median_",
+        "",
+        median_columns
+    )
+    if (is.null(channels)) {
+        channels <- available_channels
+    }
+    channels <- unique(as.character(channels))
+    stopifnot(
+        length(channels) >= 2L,
+        exploratory_channel %in% channels,
+        all(channels %in% available_channels)
+    )
+    correlation_channels <- setdiff(
+        channels,
+        exploratory_channel
+    )
+    median_columns <- paste0(
+        "Median_",
+        channels
+    )
+    # --------------------------------------------------------
+    # 5. Retrieve technically usable FCS files
+    #
+    # Retain low-cell-number wells for descriptive QC.
+    # --------------------------------------------------------
+    File_QC <- Cell_number_QC$File_QC %>%
+        dplyr::filter(
+            File_usable,
+            Group %in% GROUP_ORDER
+        )
+    stopifnot(
+        nrow(File_QC) > 0L,
+        !anyDuplicated(File_QC$FileID)
+    )
+    Well_group_annotation <-
+        Cell_number_QC$Well_group_counts %>%
+        dplyr::select(
+            WellID,
+            Group,
+            Plate,
+            Well,
+            Marker,
+            Clone,
+            Type,
+            N_Events_usable
+        )
+    stopifnot(
+        !anyDuplicated(
+            Well_group_annotation[, c(
+                "WellID",
+                "Group"
+            )]
+        )
+    )
+    if (use_pooled_cells) {
+        stopifnot(
+            !anyDuplicated(names(FCS_data)),
+            all(File_QC$FileID %in% names(FCS_data))
+        )
+    }
+    # --------------------------------------------------------
+    # 6. Statistical helper functions
+    # --------------------------------------------------------
+    safe_median <- function(x) {
+        x <- x[is.finite(x)]
+        if (!length(x)) {
+            return(NA_real_)
+        }
+        median(x)
+    }
+    safe_iqr <- function(x) {
+        x <- x[is.finite(x)]
+        if (!length(x)) {
+            return(NA_real_)
+        }
+        stats::IQR(x)
+    }
+    safe_cor <- function(
+        x,
+        y,
+        min_n = 5L
+    ) {
+        valid <- is.finite(x) &
+            is.finite(y)
+        x <- x[valid]
+        y <- y[valid]
+        n <- length(x)
+        rho <- NA_real_
+        if (
+            n >= min_n &&
+            length(unique(x)) > 1L &&
+            length(unique(y)) > 1L
+        ) {
+            rho <- stats::cor(
+                x,
+                y,
+                method = "spearman"
+            )
+        }
+        c(
+            N = n,
+            Rho = rho
+        )
+    }
+    empty_cell_cor <- tibble::tibble(
+        WellID = character(),
+        Group = character(),
+        Channel = character(),
+        N_Cells = integer(),
+        Rho = numeric()
+    )
+    # --------------------------------------------------------
+    # 7. Internal reusable ridgeline plotting function
+    #
+    # X = arcsinh-transformed median fluorescence
+    # Y = Blank / Isotype / Antibody
+    # Fill = biological group
+    #
+    # Common bandwidth across all distributions within
+    # the same channel.
+    # --------------------------------------------------------
+    plot_ridgeline <- function(
+        data,
+        selected_channels,
+        plot_title,
+        xlab,
+        ncol = ridge_ncol
+    ) {
+        plot_df <- data %>%
+            dplyr::filter(
+                Channel %in% selected_channels,
+                Group %in% GROUP_ORDER,
+                Type %in% ridge_type_order,
+                is.finite(Median_asinh)
+            ) %>%
+            dplyr::mutate(
+                Channel = factor(
+                    Channel,
+                    levels = selected_channels
+                ),
+                Group = factor(
+                    Group,
+                    levels = GROUP_ORDER
+                ),
+                Type = factor(
+                    Type,
+                    levels = ridge_type_order
+                ),
+                Baseline = as.numeric(Type)
+            )
+        if (!nrow(plot_df)) {
+            return(NULL)
+        }
+        # ----------------------------------------------------
+        # Calculate densities per channel
+        # ----------------------------------------------------
+        Density_df <- plot_df %>%
+            dplyr::group_split(
+                Channel,
+                .keep = TRUE
+            ) %>%
+            purrr::map_dfr(function(channel_df) {
+                all_values <-
+                    channel_df$Median_asinh
+                if (length(all_values) < 2L) {
+                    return(tibble::tibble(
+                        Channel = character(),
+                        Group = character(),
+                        Type = character(),
+                        Baseline = numeric(),
+                        Expression = numeric(),
+                        Density = numeric(),
+                        N_Wells = integer()
+                    ))
+                }
+                bandwidth <- stats::bw.nrd0(
+                    all_values
+                ) * ridge_bw_adjust
+                if (
+                    !is.finite(bandwidth) ||
+                    bandwidth <= 0
+                ) {
+                    bandwidth <- 0.1
+                }
+                x_min <- min(all_values) -
+                    3 * bandwidth
+                x_max <- max(all_values) +
+                    3 * bandwidth
+                channel_df %>%
+                    dplyr::group_by(
+                        Channel,
+                        Group,
+                        Type,
+                        Baseline
+                    ) %>%
+                    dplyr::group_modify(function(.x, .y) {
+                        values <- .x$Median_asinh
+                        # Density requires at least
+                        # two observations
+                        if (length(values) < 2L) {
+                            return(tibble::tibble(
+                                Expression = numeric(),
+                                Density = numeric(),
+                                N_Wells = integer()
+                            ))
+                        }
+                        d <- stats::density(
+                            values,
+                            bw = bandwidth,
+                            from = x_min,
+                            to = x_max,
+                            n = 512
+                        )
+                        tibble::tibble(
+                            Expression = d$x,
+                            Density = d$y,
+                            N_Wells = length(values)
+                        )
+                    }) %>%
+                    dplyr::ungroup()
+            })
+        # ----------------------------------------------------
+        # Normalize ridge heights within each channel
+        #
+        # Use a common maximum density so that relative
+        # peak heights remain comparable within a channel.
+        # ----------------------------------------------------
+        if (nrow(Density_df) > 0L) {
+            Density_df <- Density_df %>%
+                dplyr::mutate(
+                    Channel = factor(
+                        Channel,
+                        levels = selected_channels
+                    ),
+                    Group = factor(
+                        Group,
+                        levels = GROUP_ORDER
+                    ),
+                    Type = factor(
+                        Type,
+                        levels = ridge_type_order
+                    )
+                ) %>%
+                dplyr::group_by(Channel) %>%
+                dplyr::mutate(
+                    Ridge_height =
+                        Density /
+                        max(Density) *
+                        ridge_scale
+                ) %>%
+                dplyr::ungroup()
+        }
+        # ----------------------------------------------------
+        # Median fluorescence of each distribution
+        # ----------------------------------------------------
+        Median_df <- plot_df %>%
+            dplyr::group_by(
+                Channel,
+                Group,
+                Type,
+                Baseline
+            ) %>%
+            dplyr::summarise(
+                Median = median(
+                    Median_asinh
+                ),
+                N_Wells = dplyr::n(),
+                .groups = "drop"
+            )
+        # ----------------------------------------------------
+        # Base plot
+        #
+        # geom_blank preserves panels containing only
+        # singleton observations.
+        # ----------------------------------------------------
+        p <- ggplot2::ggplot() +
+            ggplot2::geom_blank(
+                data = plot_df,
+                ggplot2::aes(
+                    x = Median_asinh,
+                    y = Baseline
+                )
+            )
+        if (nrow(Density_df) > 0L) {
+            p <- p +
+                ggridges::geom_ridgeline(
+                    data = Density_df,
+                    ggplot2::aes(
+                        x = Expression,
+                        y = Baseline,
+                        height = Ridge_height,
+                        fill = Group,
+                        colour = Group,
+                        group = interaction(
+                            Type,
+                            Group
+                        )
+                    ),
+                    stat = "identity",
+                    position = "identity",
+                    scale = 1,
+                    alpha = ridge_alpha,
+                    linewidth = 0.45
+                )
+        }
+        # ----------------------------------------------------
+        # Median indicators
+        # ----------------------------------------------------
+        if (ridge_show_median) {
+            p <- p +
+                ggplot2::geom_segment(
+                    data = Median_df,
+                    ggplot2::aes(
+                        x = Median,
+                        xend = Median,
+                        y = Baseline,
+                        yend = Baseline + 0.15,
+                        colour = Group
+                    ),
+                    linewidth = 0.8,
+                    show.legend = FALSE
+                )
+        }
+        # ----------------------------------------------------
+        # Show individual points for singleton groups
+        # ----------------------------------------------------
+        Singleton_df <- Median_df %>%
+            dplyr::filter(N_Wells == 1L)
+        if (nrow(Singleton_df) > 0L) {
+            p <- p +
+                ggplot2::geom_point(
+                    data = Singleton_df,
+                    ggplot2::aes(
+                        x = Median,
+                        y = Baseline,
+                        colour = Group
+                    ),
+                    size = 2
+                )
+        }
+        # ----------------------------------------------------
+        # Plot formatting
+        # ----------------------------------------------------
+        p <- p +
+            ggplot2::scale_fill_manual(
+                values = group_colours,
+                breaks = GROUP_ORDER
+            ) +
+            ggplot2::scale_colour_manual(
+                values = group_colours,
+                breaks = GROUP_ORDER
+            ) +
+            ggplot2::scale_y_continuous(
+                breaks = seq_along(
+                    ridge_type_order
+                ),
+                labels = ridge_type_order,
+                limits = c(
+                    0.85,
+                    length(ridge_type_order) +
+                        max(ridge_scale, 0.15) +
+                        0.1
+                ),
+                expand = ggplot2::expansion(
+                    mult = 0
+                )
+            ) +
+            ggplot2::scale_x_continuous(
+                expand = ggplot2::expansion(
+                    mult = c(0.02, 0.02)
+                )
+            ) +
+            ggplot2::labs(
+                x = xlab,
+                y = NULL,
+                title = plot_title,
+                fill = NULL,
+                colour = NULL
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                axis.line.y = ggplot2::element_blank(),
+                axis.ticks.y = ggplot2::element_blank(),
+                axis.text.y = ggplot2::element_text(
+                    face = "bold"
+                ),
+                panel.grid.major.x = ggplot2::element_line(
+                    colour = "#E8E8E8",
+                    linewidth = 0.3
+                ),
+                panel.grid.major.y = ggplot2::element_blank(),
+                legend.position = "top",
+                legend.title = ggplot2::element_blank(),
+                panel.spacing = grid::unit(
+                    1,
+                    "lines"
+                )
+            )
+        # ----------------------------------------------------
+        # Facet by acquisition channel only
+        # ----------------------------------------------------
+        if (length(selected_channels) > 1L) {
+            p <- p +
+                ggplot2::facet_wrap(
+                    ~ Channel,
+                    scales = "free_x",
+                    ncol = ncol,
+                    labeller = ggplot2::labeller(
+                        Channel = label_fun
+                    )
+                ) +
+                ggplot2::theme(
+                    strip.text = ggplot2::element_text(
+                        face = "bold",
+                        size = 10
+                    ),
+                    axis.text.x = ggplot2::element_text(
+                        size = 8
+                    ),
+                    axis.text.y = ggplot2::element_text(
+                        size = 9
+                    )
+                )
+        }
+        return(p)
+    }
+    # --------------------------------------------------------
+    # 8. Split FCS exports by well and biological group
+    # --------------------------------------------------------
+    File_groups <- File_QC %>%
+        dplyr::group_by(
+            WellID,
+            Group
+        ) %>%
+        dplyr::group_split(
+            .keep = TRUE
+        )
+    Expression_list <- vector(
+        "list",
+        length(File_groups)
+    )
+    Blank_cell_cor_list <- vector(
+        "list",
+        length(File_groups)
+    )
+    # --------------------------------------------------------
+    # 9. Calculate fluorescence per well/group
+    # --------------------------------------------------------
+    for (i in seq_along(File_groups)) {
+        df <- File_groups[[i]]
+        well_id <- df$WellID[1]
+        group_id <- df$Group[1]
+        annotation_idx <- which(
+            Well_group_annotation$WellID == well_id &
+            Well_group_annotation$Group == group_id
+        )
+        stopifnot(
+            length(annotation_idx) == 1L
+        )
+        well_type <-
+            Well_group_annotation$Type[annotation_idx]
+        expected_n <-
+            Well_group_annotation$N_Events_usable[
+                annotation_idx
+            ]
+        stopifnot(
+            sum(df$N_Events) == expected_n
+        )
+        if (verbose &&
+            (
+                i == 1L ||
+                i %% 50L == 0L ||
+                i == length(File_groups)
+            )
+        ) {
+            message(
+                "[", i, "/", length(File_groups), "] ",
+                well_id, " | ", group_id
+            )
+        }
+        # ----------------------------------------------------
+        # Exact pooled-cell calculation
+        # ----------------------------------------------------
+        if (use_pooled_cells) {
+            matrices <- lapply(
+                seq_len(nrow(df)),
+                function(j) {
+                    file_id <- df$FileID[j]
+                    ff <- FCS_data[[file_id]]
+                    if (is.null(ff)) {
+                        stop(
+                            "Missing flowFrame: ",
+                            file_id
+                        )
+                    }
+                    mat <- flowCore::exprs(ff)
+                    stopifnot(
+                        nrow(mat) == df$N_Events[j],
+                        !anyDuplicated(colnames(mat)),
+                        all(channels %in% colnames(mat))
+                    )
+                    mat[
+                        ,
+                        channels,
+                        drop = FALSE
+                    ]
+                }
+            )
+            pooled_mat <- do.call(
+                rbind,
+                matrices
+            )
+            stopifnot(
+                nrow(pooled_mat) == expected_n
+            )
+            median_values <- vapply(
+                channels,
+                function(channel) {
+                    safe_median(
+                        pooled_mat[, channel]
+                    )
+                },
+                numeric(1)
+            )
+            iqr_values <- vapply(
+                channels,
+                function(channel) {
+                    safe_iqr(
+                        pooled_mat[, channel]
+                    )
+                },
+                numeric(1)
+            )
+            finite_cells <- vapply(
+                channels,
+                function(channel) {
+                    sum(
+                        is.finite(
+                            pooled_mat[, channel]
+                        )
+                    )
+                },
+                numeric(1)
+            )
+            constant_channel <- vapply(
+                channels,
+                function(channel) {
+                    x <- pooled_mat[, channel]
+                    x <- x[is.finite(x)]
+                    if (length(x) < 2L) {
+                        return(NA)
+                    }
+                    length(unique(x)) == 1L
+                },
+                logical(1)
+            )
+            median_method <- "Pooled-cell median"
+            # ------------------------------------------------
+            # Within-well cellular correlations
+            # Only blank wells are used
+            # ------------------------------------------------
+            if (well_type == "Blank") {
+                Blank_cell_cor_list[[i]] <- purrr::map_dfr(
+                    correlation_channels,
+                    function(channel) {
+                        result <- safe_cor(
+                            x = pooled_mat[
+                                ,
+                                exploratory_channel
+                            ],
+                            y = pooled_mat[
+                                ,
+                                channel
+                            ],
+                            min_n =
+                                min_correlation_cells
+                        )
+                        tibble::tibble(
+                            WellID = well_id,
+                            Group = group_id,
+                            Channel = channel,
+                            N_Cells = as.integer(
+                                result["N"]
+                            ),
+                            Rho = unname(
+                                result["Rho"]
+                            )
+                        )
+                    }
+                )
+            }
+        } else {
+            # ------------------------------------------------
+            # Metadata-only calculation
+            #
+            # Median of FCS medians when multiple
+            # source exports are available.
+            # ------------------------------------------------
+            median_values <- vapply(
+                median_columns,
+                function(column) {
+                    safe_median(
+                        df[[column]]
+                    )
+                },
+                numeric(1)
+            )
+            iqr_values <- rep(
+                NA_real_,
+                length(channels)
+            )
+            finite_cells <- rep(
+                NA_real_,
+                length(channels)
+            )
+            constant_channel <- rep(
+                NA,
+                length(channels)
+            )
+            median_method <- if (nrow(df) == 1L) {
+                "Single-FCS median"
+            } else {
+                "Median of FCS medians"
+            }
+        }
+        Expression_list[[i]] <- tibble::tibble(
+            WellID = well_id,
+            Group = group_id,
+            Channel = channels,
+            N_FCS = nrow(df),
+            N_Cells = expected_n,
+            N_Finite_cells = unname(
+                finite_cells
+            ),
+            Median_expression = unname(
+                median_values
+            ),
+            IQR_cell_expression = unname(
+                iqr_values
+            ),
+            Constant_channel = unname(
+                constant_channel
+            ),
+            Median_method = median_method
+        )
+    }
+    # --------------------------------------------------------
+    # 10. Combine fluorescence results
+    # --------------------------------------------------------
+    Well_expression <- dplyr::bind_rows(
+        Expression_list
+    ) %>%
+        dplyr::left_join(
+            Well_group_annotation %>%
+                dplyr::select(-N_Events_usable),
+            by = c(
+                "WellID",
+                "Group"
+            )
+        ) %>%
+        dplyr::mutate(
+            Median_asinh = asinh(
+                Median_expression / cofactor
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Type = factor(
+                Type,
+                levels = TYPE_ORDER
+            ),
+            Channel = factor(
+                Channel,
+                levels = channels
+            )
+        ) %>%
+        dplyr::relocate(
+            WellID,
+            Plate,
+            Well,
+            Marker,
+            Clone,
+            Type,
+            Group,
+            Channel
+        )
+    Blank_cell_correlations <- dplyr::bind_rows(
+        empty_cell_cor,
+        dplyr::bind_rows(Blank_cell_cor_list)
+    )
+    # --------------------------------------------------------
+    # 11. Extract exploratory fluorescence
+    # --------------------------------------------------------
+    Exploratory_expression <- Well_expression %>%
+        dplyr::filter(
+            Channel == exploratory_channel
+        ) %>%
+        dplyr::mutate(
+            Group = as.character(Group),
+            Type = as.character(Type)
+        )
+    Blank_expression <- Exploratory_expression %>%
+        dplyr::filter(Type == "Blank")
+    Isotype_expression <- Exploratory_expression %>%
+        dplyr::filter(Type == "Isotype")
+    Antibody_expression <- Exploratory_expression %>%
+        dplyr::filter(Type == "Antibody")
+    # --------------------------------------------------------
+    # 12. Overall exploratory fluorescence summary
+    # --------------------------------------------------------
+    Fluorescence_summary <- Exploratory_expression %>%
+        dplyr::group_by(
+            Group,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Wells = dplyr::n_distinct(WellID),
+            Total_cells = sum(N_Cells),
+            N_Finite_wells = sum(
+                is.finite(Median_expression)
+            ),
+            # Calculate IQR before overwriting median columns
+            IQR_expression = safe_iqr(
+                Median_expression
+            ),
+            IQR_asinh = safe_iqr(
+                Median_asinh
+            ),
+            Median_expression = safe_median(
+                Median_expression
+            ),
+            Median_asinh = safe_median(
+                Median_asinh
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::relocate(
+            Median_expression,
+            IQR_expression,
+            Median_asinh,
+            IQR_asinh,
+            .after = N_Finite_wells
+        )
+    # --------------------------------------------------------
+    # 13. Overall channel expression and stability
+    # --------------------------------------------------------
+    Channel_summary <- Well_expression %>%
+        dplyr::group_by(
+            Group,
+            Type,
+            Channel
+        ) %>%
+        dplyr::summarise(
+            N_Wells = dplyr::n_distinct(WellID),
+            N_Finite_wells = sum(
+                is.finite(Median_expression)
+            ),
+            Between_well_IQR = safe_iqr(
+                Median_expression
+            ),
+            Between_well_IQR_asinh = safe_iqr(
+                Median_asinh
+            ),
+            Median_expression = safe_median(
+                Median_expression
+            ),
+            Median_asinh = safe_median(
+                Median_asinh
+            ),
+            Median_within_well_IQR = safe_median(
+                IQR_cell_expression
+            ),
+            N_Wells_constant = if (
+                all(is.na(Constant_channel))
+            ) {
+                NA_integer_
+            } else {
+                sum(
+                    Constant_channel,
+                    na.rm = TRUE
+                )
+            },
+            .groups = "drop"
+        ) %>%
+        dplyr::relocate(
+            Median_expression,
+            Between_well_IQR,
+            Median_asinh,
+            Between_well_IQR_asinh,
+            .after = N_Finite_wells
+        )
+    # --------------------------------------------------------
+    # 14. Blank-well PE correlations across wells
+    #
+    # One observation = one blank-well median
+    # --------------------------------------------------------
+    Blank_channel_expression <- Well_expression %>%
+        dplyr::filter(
+            Type == "Blank"
+        ) %>%
+        dplyr::mutate(
+            Group = as.character(Group),
+            Channel = as.character(Channel)
+        )
+    Blank_PE_reference <- Blank_expression %>%
+        dplyr::select(
+            WellID,
+            Group,
+            PE_reference = Median_expression
+        )
+    Blank_well_correlations <- tidyr::expand_grid(
+        Group = GROUP_ORDER,
+        Channel = correlation_channels
+    ) %>%
+        purrr::pmap_dfr(function(Group, Channel) {
+            df <- Blank_channel_expression %>%
+                dplyr::filter(
+                    .data$Group == .env$Group,
+                    .data$Channel == .env$Channel
+                ) %>%
+                dplyr::left_join(
+                    Blank_PE_reference,
+                    by = c(
+                        "WellID",
+                        "Group"
+                    )
+                )
+            result <- safe_cor(
+                x = df$PE_reference,
+                y = df$Median_expression,
+                min_n = min_correlation_wells
+            )
+            tibble::tibble(
+                Group = Group,
+                Channel = Channel,
+                N_Wells = as.integer(
+                    result["N"]
+                ),
+                Rho = unname(
+                    result["Rho"]
+                )
+            )
+        }) %>%
+        dplyr::mutate(
+            Background_associated =
+                !is.na(Rho) &
+                abs(Rho) >= background_cor_cutoff
+        )
+    # --------------------------------------------------------
+    # 15. Within-well cellular correlation summary
+    #
+    # Each correlation is first calculated independently
+    # within one blank well and biological group.
+    # --------------------------------------------------------
+    Blank_cell_cor_summary <- Blank_cell_correlations %>%
+        dplyr::group_by(
+            Group,
+            Channel
+        ) %>%
+        dplyr::summarise(
+            N_Wells_evaluated = dplyr::n(),
+            N_Wells = sum(
+                is.finite(Rho)
+            ),
+            Median_cells_per_well = safe_median(
+                N_Cells[is.finite(Rho)]
+            ),
+            Median_rho = safe_median(
+                Rho
+            ),
+            Median_abs_rho = safe_median(
+                abs(Rho)
+            ),
+            IQR_rho = safe_iqr(
+                Rho
+            ),
+            Fraction_high_correlation = if (
+                any(is.finite(Rho))
+            ) {
+                mean(
+                    abs(
+                        Rho[is.finite(Rho)]
+                    ) >= background_cor_cutoff
+                )
+            } else {
+                NA_real_
+            },
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Background_associated =
+                N_Wells >= min_correlation_wells &
+                !is.na(Median_rho) &
+                abs(Median_rho) >=
+                    background_cor_cutoff
+        )
+    # --------------------------------------------------------
+    # 16. Combine background correlation reports
+    # --------------------------------------------------------
+    Background_correlations <- dplyr::bind_rows(
+        Blank_well_correlations %>%
+            dplyr::transmute(
+                Group,
+                Channel,
+                Analysis = "Across blank wells",
+                N_Wells,
+                Rho,
+                Background_associated
+            ),
+        Blank_cell_cor_summary %>%
+            dplyr::transmute(
+                Group,
+                Channel,
+                Analysis = "Within blank wells",
+                N_Wells,
+                Rho = Median_rho,
+                Background_associated
+            )
+    )
+    Background_associated_channels <-
+        Background_correlations %>%
+        dplyr::filter(
+            Background_associated
+        ) %>%
+        dplyr::arrange(
+            Group,
+            Analysis,
+            dplyr::desc(abs(Rho))
+        )
+    # --------------------------------------------------------
+    # 17. Retrieve exact antibody/isotype relationships
+    # --------------------------------------------------------
+    Antibody_mapping <-
+        Isotype_QC$Antibody_isotype_QC %>%
+        dplyr::select(
+            WellID,
+            Isotype,
+            Isotype_WellID,
+            Infinity_target,
+            Infinity_isotype,
+            Exact_isotype_match,
+            Own_QC_pass,
+            Isotype_QC_pass,
+            Combined_QC_pass
+        )
+    stopifnot(
+        !anyDuplicated(Antibody_mapping$WellID)
+    )
+    # --------------------------------------------------------
+    # 18. Annotate individual isotype expression
+    # --------------------------------------------------------
+    Isotype_expression <- Isotype_expression %>%
+        dplyr::left_join(
+            Isotype_QC$Isotype_overview %>%
+                dplyr::select(
+                    WellID,
+                    Isotype,
+                    Control_QC_pass,
+                    Control_QC_status,
+                    Valid_reference,
+                    N_Associated_antibodies
+                ),
+            by = "WellID"
+        )
+    # --------------------------------------------------------
+    # 19. Prepare matched isotype background
+    #
+    # Match controls within the same biological group.
+    # --------------------------------------------------------
+    Isotype_reference <- Isotype_expression %>%
+        dplyr::transmute(
+            Isotype_WellID = WellID,
+            Group,
+            Isotype_cells = N_Cells,
+            Isotype_median = Median_expression,
+            Isotype_asinh = Median_asinh,
+            Isotype_median_method = Median_method
+        )
+    stopifnot(
+        !anyDuplicated(
+            Isotype_reference[, c(
+                "Isotype_WellID",
+                "Group"
+            )]
+        )
+    )
+    # --------------------------------------------------------
+    # 20. Calculate isotype-adjusted antibody expression
+    # --------------------------------------------------------
+    Isotype_adjusted_expression <-
+        Antibody_expression %>%
+        dplyr::left_join(
+            Antibody_mapping,
+            by = "WellID"
+        ) %>%
+        dplyr::left_join(
+            Isotype_reference,
+            by = c(
+                "Isotype_WellID",
+                "Group"
+            ),
+            na_matches = "never"
+        ) %>%
+        dplyr::mutate(
+            Has_usable_isotype =
+                Exact_isotype_match %in% TRUE &
+                is.finite(Isotype_asinh) &
+                !is.na(Isotype_cells) &
+                Isotype_cells > 0,
+            Antibody_median =
+                Median_expression,
+            Antibody_asinh =
+                Median_asinh,
+            Antibody_cells =
+                N_Cells,
+            # Linear-scale median difference
+            Adjusted_expression = dplyr::if_else(
+                Has_usable_isotype,
+                Antibody_median -
+                    Isotype_median,
+                NA_real_
+            ),
+            # Arcsinh-scale median difference
+            Adjusted_asinh = dplyr::if_else(
+                Has_usable_isotype,
+                Antibody_asinh -
+                    Isotype_asinh,
+                NA_real_
+            ),
+            # Group-specific cell-number eligibility
+            Pair_group_pass =
+                Has_usable_isotype &
+                Antibody_cells >= min_cells &
+                dplyr::coalesce(
+                    Isotype_cells >= min_isotype_cells,
+                    FALSE
+                ),
+            Expression_status = dplyr::case_when(
+                !Has_usable_isotype ~
+                    "No usable matched isotype",
+                !is.finite(Antibody_asinh) ~
+                    "Invalid antibody expression",
+                !Pair_group_pass ~
+                    "Insufficient cells",
+                Adjusted_asinh > 0 ~
+                    "Above matched isotype",
+                Adjusted_asinh <= 0 ~
+                    "At or below matched isotype",
+                TRUE ~
+                    "Not evaluated"
+            )
+        )
+    # --------------------------------------------------------
+    # 21. Summarize isotype-adjusted expression
+    # --------------------------------------------------------
+    Adjusted_expression_summary <-
+        Isotype_adjusted_expression %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Antibody_wells = dplyr::n(),
+            N_With_matched_isotype = sum(
+                Has_usable_isotype
+            ),
+            N_Passing_group_cell_QC = sum(
+                Pair_group_pass
+            ),
+            N_Finite_adjusted_expression = sum(
+                Pair_group_pass &
+                is.finite(Adjusted_asinh)
+            ),
+            N_Above_isotype = sum(
+                Pair_group_pass &
+                Adjusted_asinh > 0,
+                na.rm = TRUE
+            ),
+            N_At_or_below_isotype = sum(
+                Pair_group_pass &
+                Adjusted_asinh <= 0,
+                na.rm = TRUE
+            ),
+            Median_adjusted_asinh = safe_median(
+                Adjusted_asinh[
+                    Pair_group_pass
+                ]
+            ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 22. Compare raw and adjusted group differences
+    #
+    # Only calculated for exactly two biological groups.
+    # --------------------------------------------------------
+    Group_comparison <- NULL
+    Reversed_markers <- NULL
+    if (length(GROUP_ORDER) == 2L) {
+        group1 <- GROUP_ORDER[1]
+        group2 <- GROUP_ORDER[2]
+        Group_comparison <-
+            Isotype_adjusted_expression %>%
+            dplyr::filter(
+                Has_usable_isotype,
+                is.finite(Antibody_asinh),
+                is.finite(Adjusted_asinh)
+            ) %>%
+            dplyr::group_by(
+                WellID,
+                Marker,
+                Clone,
+                Infinity_target,
+                Isotype
+            ) %>%
+            dplyr::filter(
+                dplyr::n_distinct(Group) == 2L
+            ) %>%
+            dplyr::summarise(
+                Expression_group1 =
+                    Antibody_asinh[
+                        match(group1, Group)
+                    ],
+                Expression_group2 =
+                    Antibody_asinh[
+                        match(group2, Group)
+                    ],
+                Isotype_group1 =
+                    Isotype_asinh[
+                        match(group1, Group)
+                    ],
+                Isotype_group2 =
+                    Isotype_asinh[
+                        match(group2, Group)
+                    ],
+                Adjusted_group1 =
+                    Adjusted_asinh[
+                        match(group1, Group)
+                    ],
+                Adjusted_group2 =
+                    Adjusted_asinh[
+                        match(group2, Group)
+                    ],
+                Both_groups_pass = all(
+                    Pair_group_pass
+                ),
+                Combined_QC_pass = all(
+                    Combined_QC_pass %in% TRUE
+                ),
+                .groups = "drop"
+            ) %>%
+            dplyr::mutate(
+                Group1 = group1,
+                Group2 = group2,
+                Raw_difference =
+                    Expression_group2 -
+                    Expression_group1,
+                Isotype_difference =
+                    Isotype_group2 -
+                    Isotype_group1,
+                Adjusted_difference =
+                    Adjusted_group2 -
+                    Adjusted_group1,
+                Direction_reversed =
+                    Raw_difference *
+                    Adjusted_difference < 0,
+                Difference_change =
+                    Adjusted_difference -
+                    Raw_difference
+            )
+        Reversed_markers <- Group_comparison %>%
+            dplyr::filter(
+                Both_groups_pass,
+                Combined_QC_pass,
+                Direction_reversed
+            ) %>%
+            dplyr::arrange(
+                dplyr::desc(abs(Difference_change))
+            )
+    }
+    # ========================================================
+    # QC visualization
+    # ========================================================
+    # --------------------------------------------------------
+    # 23. Plot 1: exploratory fluorescence
+    #
+    # UPDATED: ridgeline density
+    #
+    # Blank, Isotype and Antibody on the same expression axis
+    # Biological groups overlaid within each well type
+    # --------------------------------------------------------
+    p_exploratory <- plot_ridgeline(
+        data = Well_expression,
+        selected_channels = exploratory_channel,
+        plot_title =
+            "Exploratory-channel fluorescence",
+        xlab = paste0(
+            "Median ",
+            exploratory_channel,
+            " fluorescence (arcsinh)"
+        ),
+        ncol = 1L
+    )
+    # --------------------------------------------------------
+    # 24. Plot 2: all measured channels
+    #
+    # UPDATED: ridgeline density
+    #
+    # One facet per channel
+    # Blank, Isotype and Antibody together within each facet
+    # --------------------------------------------------------
+    p_all_channels <- plot_ridgeline(
+        data = Well_expression,
+        selected_channels = channels,
+        plot_title =
+            "Overall channel expression",
+        xlab =
+            "Median channel intensity (arcsinh)",
+        ncol = ridge_ncol
+    )
+    # --------------------------------------------------------
+    # 25. Plot 3: individual isotype-control fluorescence
+    # --------------------------------------------------------
+    p_isotype_background <- NULL
+    if (nrow(Isotype_expression) > 0L) {
+        p_isotype_background <- Isotype_expression %>%
+            dplyr::filter(
+                is.finite(Median_asinh)
+            ) %>%
+            dplyr::mutate(
+                Label = label_fun(
+                    paste0(
+                        Isotype,
+                        " | ",
+                        WellID
+                    )
+                ),
+                Group = factor(
+                    Group,
+                    levels = GROUP_ORDER
+                )
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Median_asinh,
+                    y = Label,
+                    colour = Group
+                )
+            ) +
+            ggplot2::geom_point(
+                position = ggplot2::position_dodge(
+                    width = 0.5
+                ),
+                size = 3,
+                alpha = 0.9
+            ) +
+            ggplot2::scale_colour_manual(
+                values = group_colours
+            ) +
+            ggplot2::labs(
+                x = paste0(
+                    "Median ",
+                    exploratory_channel,
+                    " (arcsinh)"
+                ),
+                y = NULL,
+                title =
+                    "Individual isotype background"
+            ) +
+            theme_cell()
+    }
+    # --------------------------------------------------------
+    # 26. Plot 4: PE background correlation heatmap
+    # --------------------------------------------------------
+    channel_order <- Background_correlations %>%
+        dplyr::group_by(Channel) %>%
+        dplyr::summarise(
+            Max_abs_rho = if (
+                any(is.finite(Rho))
+            ) {
+                max(
+                    abs(Rho),
+                    na.rm = TRUE
+                )
+            } else {
+                -1
+            },
+            .groups = "drop"
+        ) %>%
+        dplyr::arrange(Max_abs_rho) %>%
+        dplyr::pull(Channel)
+    cor_plot_df <- Background_correlations %>%
+        dplyr::mutate(
+            Channel = factor(
+                Channel,
+                levels = channel_order
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Analysis = factor(
+                Analysis,
+                levels = c(
+                    "Across blank wells",
+                    "Within blank wells"
+                )
+            ),
+            Tile_label = ifelse(
+                is.finite(Rho),
+                paste0(
+                    sprintf("%.2f", Rho),
+                    ifelse(
+                        Background_associated,
+                        "*",
+                        ""
+                    ),
+                    "\n(n=",
+                    N_Wells,
+                    ")"
+                ),
+                paste0(
+                    "NA\n(n=",
+                    N_Wells,
+                    ")"
+                )
+            )
+        )
+    p_background_correlations <- ggplot2::ggplot(
+        cor_plot_df,
+        ggplot2::aes(
+            x = Group,
+            y = Channel,
+            fill = Rho
+        )
+    ) +
+        ggplot2::geom_tile(
+            colour = "white",
+            linewidth = 0.6
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = Tile_label),
+            size = 2.8,
+            lineheight = 0.9
+        ) +
+        ggplot2::scale_fill_gradient2(
+            low = "#69A9A4",
+            mid = "#FFFFFF",
+            high = "#D87A91",
+            midpoint = 0,
+            limits = c(-1, 1),
+            na.value = "#D5D8DB",
+            name = "Spearman rho"
+        ) +
+        ggplot2::scale_x_discrete(
+            position = "top"
+        ) +
+        ggplot2::scale_y_discrete(
+            labels = label_fun
+        ) +
+        ggplot2::facet_wrap(
+            ~ Analysis
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = NULL,
+            title = paste0(
+                exploratory_channel,
+                " background-associated channels"
+            ),
+            subtitle = paste0(
+                "* |rho| >= ",
+                background_cor_cutoff,
+                "; minimum ",
+                min_correlation_wells,
+                " wells"
+            )
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            axis.line = ggplot2::element_blank(),
+            axis.ticks = ggplot2::element_blank(),
+            axis.text.y = ggplot2::element_text(
+                size = 9
+            ),
+            legend.position = "right"
+        )
+    # --------------------------------------------------------
+    # 27. Plot 5: within-well correlation distribution
+    # --------------------------------------------------------
+    p_blank_cell_cor <- NULL
+    valid_cell_cor <- Blank_cell_correlations %>%
+        dplyr::filter(
+            is.finite(Rho)
+        )
+    if (nrow(valid_cell_cor) > 0L) {
+        p_blank_cell_cor <- valid_cell_cor %>%
+            dplyr::mutate(
+                Channel = factor(
+                    Channel,
+                    levels = channel_order
+                ),
+                Group = factor(
+                    Group,
+                    levels = GROUP_ORDER
+                )
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Rho,
+                    y = Channel,
+                    fill = Group
+                )
+            ) +
+            ggplot2::geom_vline(
+                xintercept = 0,
+                colour = "grey70"
+            ) +
+            ggplot2::geom_vline(
+                xintercept = c(
+                    -background_cor_cutoff,
+                    background_cor_cutoff
+                ),
+                linetype = "dashed",
+                colour = "grey50"
+            ) +
+            ggplot2::geom_boxplot(
+                position = ggplot2::position_dodge(
+                    width = 0.75
+                ),
+                width = 0.65,
+                outlier.shape = NA,
+                linewidth = 0.35
+            ) +
+            ggplot2::scale_fill_manual(
+                values = group_colours
+            ) +
+            ggplot2::scale_x_continuous(
+                limits = c(-1, 1),
+                breaks = seq(-1, 1, 0.5)
+            ) +
+            ggplot2::scale_y_discrete(
+                labels = label_fun
+            ) +
+            ggplot2::labs(
+                x =
+                    "Within-well cellular Spearman rho",
+                y = NULL,
+                title =
+                    "Blank-well cellular correlations"
+            ) +
+            theme_cell()
+    }
+    # --------------------------------------------------------
+    # 28. Plot 6: isotype-adjusted expression
+    # --------------------------------------------------------
+    adjusted_plot_df <-
+        Isotype_adjusted_expression %>%
+        dplyr::filter(
+            Pair_group_pass,
+            is.finite(Adjusted_asinh)
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_adjusted_signal <- ggplot2::ggplot(
+        adjusted_plot_df,
+        ggplot2::aes(
+            x = Group,
+            y = Adjusted_asinh,
+            fill = Group
+        )
+    ) +
+        ggplot2::geom_hline(
+            yintercept = 0,
+            colour = "grey50",
+            linetype = "dashed"
+        ) +
+        ggplot2::geom_boxplot(
+            width = 0.4,
+            outlier.shape = NA,
+            linewidth = 0.4,
+            alpha = 0.7
+        ) +
+        ggplot2::scale_fill_manual(
+            values = group_colours
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Antibody - isotype (arcsinh)",
+            title =
+                "Isotype-adjusted antibody expression"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    if (show_points) {
+        p_adjusted_signal <- p_adjusted_signal +
+            ggplot2::geom_point(
+                shape = 21,
+                position = ggplot2::position_jitter(
+                    width = 0.12,
+                    height = 0,
+                    seed = 1234
+                ),
+                size = 1.5,
+                alpha = 0.45,
+                stroke = 0.2
+            )
+    }
+    # --------------------------------------------------------
+    # 29. Plot 7: raw versus adjusted group differences
+    # --------------------------------------------------------
+    p_raw_vs_adjusted <- NULL
+    if (!is.null(Group_comparison)) {
+        comparison_plot_df <- Group_comparison %>%
+            dplyr::filter(
+                Both_groups_pass,
+                Combined_QC_pass
+            ) %>%
+            dplyr::mutate(
+                Direction = dplyr::case_when(
+                    Direction_reversed ~
+                        "Direction reversed",
+                    Raw_difference == 0 |
+                        Adjusted_difference == 0 ~
+                        "Zero difference",
+                    TRUE ~
+                        "Direction retained"
+                )
+            )
+        if (nrow(comparison_plot_df) > 0L) {
+            p_raw_vs_adjusted <- ggplot2::ggplot(
+                comparison_plot_df,
+                ggplot2::aes(
+                    x = Raw_difference,
+                    y = Adjusted_difference,
+                    colour = Direction
+                )
+            ) +
+                ggplot2::geom_hline(
+                    yintercept = 0,
+                    colour = "grey70"
+                ) +
+                ggplot2::geom_vline(
+                    xintercept = 0,
+                    colour = "grey70"
+                ) +
+                ggplot2::geom_abline(
+                    slope = 1,
+                    intercept = 0,
+                    colour = "grey50",
+                    linetype = "dashed"
+                ) +
+                ggplot2::geom_point(
+                    size = 2.2,
+                    alpha = 0.7
+                ) +
+                ggplot2::scale_colour_manual(
+                    values = c(
+                        "Direction reversed" =
+                            "#D87A91",
+                        "Direction retained" =
+                            "#69A9A4",
+                        "Zero difference" =
+                            "#D5D8DB"
+                    )
+                ) +
+                ggplot2::coord_equal() +
+                ggplot2::labs(
+                    x = paste0(
+                        "Raw difference (",
+                        group2,
+                        " - ",
+                        group1,
+                        ")"
+                    ),
+                    y = paste0(
+                        "Adjusted difference (",
+                        group2,
+                        " - ",
+                        group1,
+                        ")"
+                    ),
+                    title =
+                        "Effect of isotype adjustment",
+                    subtitle = paste0(
+                        nrow(Reversed_markers),
+                        " / ",
+                        nrow(comparison_plot_df),
+                        " antibody wells reversed direction"
+                    )
+                ) +
+                theme_cell()
+        }
+    }
+    # --------------------------------------------------------
+    # 30. Overall fluorescence QC summary
+    # --------------------------------------------------------
+    Overall_summary <- tibble::tibble(
+        Median_method = if (use_pooled_cells) {
+            "Pooled-cell median"
+        } else {
+            "Median of available FCS medians"
+        },
+        N_Usable_FCS = nrow(File_QC),
+        N_Well_group_combinations =
+            dplyr::n_distinct(
+                Exploratory_expression$WellID,
+                Exploratory_expression$Group
+            ),
+        N_Channels = length(channels),
+        N_Blank_well_groups =
+            nrow(Blank_expression),
+        N_Isotype_well_groups =
+            nrow(Isotype_expression),
+        N_Antibody_well_groups =
+            nrow(Antibody_expression),
+        N_Background_associated_channels =
+            dplyr::n_distinct(
+                Background_associated_channels$Channel
+            ),
+        N_Antibody_groups_with_isotype = sum(
+            Isotype_adjusted_expression$Has_usable_isotype
+        ),
+        N_Antibody_groups_passing_cell_QC = sum(
+            Isotype_adjusted_expression$Pair_group_pass
+        ),
+        N_Direction_reversed = if (
+            is.null(Reversed_markers)
+        ) {
+            NA_integer_
+        } else {
+            nrow(Reversed_markers)
+        }
+    )
+    # --------------------------------------------------------
+    # 31. Ridgeline sample-size summary
+    #
+    # Important because there are fewer blank and isotype
+    # wells than antibody wells.
+    # --------------------------------------------------------
+    Ridgeline_summary <- Well_expression %>%
+        dplyr::group_by(
+            Channel,
+            Group,
+            Type
+        ) %>%
+        dplyr::summarise(
+            N_Wells = dplyr::n_distinct(WellID),
+            N_Finite_wells = sum(
+                is.finite(Median_asinh)
+            ),
+            Median_asinh = safe_median(
+                Median_asinh
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Density_available =
+                N_Finite_wells >= 2L,
+            Density_low_support =
+                N_Finite_wells >= 2L &
+                N_Finite_wells < 5L
+        )
+    # --------------------------------------------------------
+    # 32. Print summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n")
+        cat("========================================\n")
+        cat("QC4: Fluorescence QC\n")
+        cat("========================================\n")
+        cat(
+            "Exploratory channel:",
+            exploratory_channel,
+            "\n"
+        )
+        cat(
+            "Arcsinh cofactor:",
+            cofactor,
+            "\n"
+        )
+        cat(
+            "Biological groups:",
+            paste(GROUP_ORDER, collapse = ", "),
+            "\n"
+        )
+        cat("\nOverall summary:\n")
+        print(
+            t(as.data.frame(Overall_summary)),
+            quote = FALSE
+        )
+        cat("\nExploratory fluorescence summary:\n")
+        print(
+            as.data.frame(
+                Fluorescence_summary
+            ),
+            row.names = FALSE
+        )
+        cat("\nBackground-associated channels:\n")
+        print(
+            as.data.frame(
+                Background_associated_channels
+            ),
+            row.names = FALSE
+        )
+        cat("\nIsotype-adjusted expression summary:\n")
+        print(
+            as.data.frame(
+                Adjusted_expression_summary
+            ),
+            row.names = FALSE
+        )
+        cat("\nExploratory ridgeline sample sizes:\n")
+        print(
+            Ridgeline_summary %>%
+                dplyr::filter(
+                    Channel == exploratory_channel
+                ) %>%
+                as.data.frame(),
+            row.names = FALSE
+        )
+        if (!is.null(Reversed_markers)) {
+            cat(
+                "\nAntibody wells reversing direction:",
+                nrow(Reversed_markers),
+                "\n"
+            )
+        }
+        if (!use_pooled_cells) {
+            cat(
+                "\nMetadata-only mode:",
+                "\nPooled-cell medians are not available.",
+                "\nWithin-well cellular correlations",
+                "were not calculated.\n"
+            )
+        }
+        cat("\nRidgeline settings:\n")
+        cat(
+            "Ridge scale:",
+            ridge_scale,
+            "\n"
+        )
+        cat(
+            "Ridge alpha:",
+            ridge_alpha,
+            "\n"
+        )
+        cat(
+            "Bandwidth adjustment:",
+            ridge_bw_adjust,
+            "\n"
+        )
+        cat("========================================\n")
+    }
+    # --------------------------------------------------------
+    # 33. Return all QC results
+    # --------------------------------------------------------
+    return(list(
+        Overall_summary =
+            Overall_summary,
+        Well_expression =
+            Well_expression,
+        Exploratory_expression =
+            Exploratory_expression,
+        Fluorescence_summary =
+            Fluorescence_summary,
+        Channel_summary =
+            Channel_summary,
+        Blank_expression =
+            Blank_expression,
+        Isotype_expression =
+            Isotype_expression,
+        Antibody_expression =
+            Antibody_expression,
+        Blank_well_correlations =
+            Blank_well_correlations,
+        Blank_cell_correlations =
+            Blank_cell_correlations,
+        Blank_cell_cor_summary =
+            Blank_cell_cor_summary,
+        Background_correlations =
+            Background_correlations,
+        Background_associated_channels =
+            Background_associated_channels,
+        Isotype_adjusted_expression =
+            Isotype_adjusted_expression,
+        Adjusted_expression_summary =
+            Adjusted_expression_summary,
+        Group_comparison =
+            Group_comparison,
+        Reversed_markers =
+            Reversed_markers,
+        Ridgeline_summary =
+            Ridgeline_summary,
+        plots = list(
+            Exploratory_fluorescence =
+                p_exploratory,
+            All_channels =
+                p_all_channels,
+            Isotype_background =
+                p_isotype_background,
+            Background_correlations =
+                p_background_correlations,
+            Blank_cell_correlations =
+                p_blank_cell_cor,
+            Isotype_adjusted_signal =
+                p_adjusted_signal,
+            Raw_vs_adjusted =
+                p_raw_vs_adjusted
+        ),
+        Settings = list(
+            exploratory_channel =
+                exploratory_channel,
+            channels =
+                channels,
+            cofactor =
+                cofactor,
+            expected_groups =
+                GROUP_ORDER,
+            min_cells =
+                min_cells,
+            min_isotype_cells =
+                min_isotype_cells,
+            background_cor_cutoff =
+                background_cor_cutoff,
+            min_correlation_wells =
+                min_correlation_wells,
+            min_correlation_cells =
+                min_correlation_cells,
+            use_pooled_cells =
+                use_pooled_cells,
+            colours =
+                group_colours,
+            ridge_scale =
+                ridge_scale,
+            ridge_alpha =
+                ridge_alpha,
+            ridge_bw_adjust =
+                ridge_bw_adjust,
+            ridge_ncol =
+                ridge_ncol,
+            ridge_show_median =
+                ridge_show_median,
+            ridge_type_order =
+                ridge_type_order
         )
     ))
 }

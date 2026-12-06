@@ -1,6 +1,6 @@
 # Run selected lines from the repository root; replace these example paths.
 # CRAN: install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
-#                         "purrr", "ggplot2", "scales"))
+#                         "purrr", "ggplot2", "scales", "ggridges"))
 # Bioconductor: install.packages("BiocManager"); BiocManager::install("flowCore")
 source("InfinityFlow_Inhouse_Pipeline.R")
 
@@ -36,3 +36,16 @@ Cell_QC$Failed_cell_wells
 print(Cell_QC$plots$Cell_counts)
 # Optional, with an existing output directory:
 # saveRDS(Cell_QC, "results/Cell_QC.rds")
+
+# QC2: antibody/marker coverage (independent of minimum cell counts).
+Missing_QC <- qc_missing_antibodies(Cell_QC)
+# QC3: exact isotype matching, control QC and antibody retention.
+Isotype_QC <- qc_isotype_availability(Cell_QC, Well_annotation)
+# QC4: pooled-cell fluorescence summaries and background/isotype comparisons.
+# Replace PE-A with the exploratory channel in your acquisition.
+Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC,
+    FCS_data = FCS_data, exploratory_channel = "PE-A")
+print(Fluorescence_QC$plots$All_channels)
+
+# Metadata-only alternative (no within-well cellular correlations):
+# Fluorescence_QC <- qc_fluorescence(Cell_QC, Isotype_QC, exploratory_channel = "PE-A")
