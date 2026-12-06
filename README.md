@@ -42,7 +42,7 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_isotype_availability(Cell_QC, Well_annotation)` — QC3: matched-isotype availability and retention; see the [function guide](FUNCTIONS.md#qc-isotype-availability) for inputs, reports and plots.
 - `qc_fluorescence(Cell_QC, Isotype_QC, FCS_data)` — QC4: fluorescence background and isotype adjustment; see the [function guide](FUNCTIONS.md#qc-fluorescence) for inputs, reports and plots.
 - `qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)` — QC5: returns plate maps, spatial QC tables and preliminary eligibility.
-- `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, required controls, InfinityFlow annotations and a merge manifest.
+- `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, biological target names, original-to-final mappings, required controls, InfinityFlow annotations and a merge manifest.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -79,6 +79,7 @@ print(Plate_QC$plots$Plate_eligibility)
 Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation,
     Fluorescence_QC = Fluorescence_QC)
 Selection_QC$Selection_summary
+Selection_QC$Target_name_mapping
 Selection_QC$Infinity_annotation
 Selection_QC$Merge_manifest
 # No FCS files are merged or written by QC6.
@@ -90,6 +91,8 @@ Selection_QC$Merge_manifest
 - QC4 requires at least two channels. Supply `FCS_data` for pooled-cell medians and cellular blank-well correlations; omit it for descriptive median-of-file-medians summaries.
 - Fluorescence correlations are descriptive background associations; adjusted signals do not change the original events.
 - QC5 visualizes preliminary eligibility; QC6 applies final thresholds and manual well exclusions.
+- QC6 defaults to biological marker names, standardized isotype names and clone/well suffixes for duplicates; original IDs remain in `*_original` columns.
+- Set `use_marker_names = FALSE` for the previous target IDs; use `show_marker` and `show_values` to control final plate labels.
 - QC6 retains separate antibody clones, includes only required passing controls, and excludes blanks.
 - QC6 fluorescence flags are descriptive; they do not filter selection. No FCS merging or InfinityFlow analysis is performed.
 - Supply expected groups explicitly to detect groups absent from all files.

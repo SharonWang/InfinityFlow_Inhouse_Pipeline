@@ -333,6 +333,7 @@ print(Plate_QC$plots$Plate_eligibility)
 - **Function:** `qc_antibody_selection()`
 - **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
 - **Behavior:** Requires dplyr, tidyr, purrr, ggplot2 and stringr. Re-evaluates antibody/control counts under current thresholds and manual exclusions. Antibodies require an exact valid control and passing counts in every group; retain only the passing isotypes required by selected antibodies. Blank wells are excluded. Duplicate markers and different clones remain separate physical targets. Uses technically usable original exports and validates selected event totals against QC1. Sensitivity analysis varies both thresholds while keeping manual exclusions and the effective total-cell minimum fixed. Empty selection returns empty preparation tables with a warning. Outputs plan future merged filenames; this function does not merge, write FCS files, split cells or run InfinityFlow. No input objects are modified.
+- **Naming:** Default `use_marker_names = TRUE` uses ASCII-cleaned biological marker names. Mouse/Rat/Armenian Hamster/Syrian Hamster isotypes receive `m`/`r`/`AH`/`SH` prefixes. Duplicate cleaned markers receive clone or well suffixes, with further suffixes for remaining case-insensitive collisions. Names are assigned across the full annotation before selection. Original physical control links are preserved.
 - **Inputs:**
   - `Cell_number_QC`: List from qc_cell_number(), with complete Well_group_counts, File_QC (File_usable, FileID, WellID, Group and N_Events), and Settings. All wells/groups must agree with Well_annotation.
   - `Isotype_QC`: List from qc_isotype_availability(), including Antibody_isotype_QC, Isotype_overview and Settings. Exact antibody/control mapping must agree with current Well_annotation.
@@ -344,9 +345,18 @@ print(Plate_QC$plots$Plate_eligibility)
   - `cell_cutoffs`: Nonempty numeric vector of positive integer antibody thresholds for sensitivity analysis; default c(10, 20, 30, 40, 50, 75, 100, 150, 200). The configured min_cells is included.
   - `isotype_cutoffs`: Nonempty numeric vector of positive integer isotype thresholds; default c(10, 20, 30, 40, 50, 75, 100, 150, 200). The configured min_isotype_cells is included.
   - `exclude_well_ids`: NULL (default), or character vector of physical WellIDs to exclude. Unknown IDs cause an error. Excluding an isotype control also removes antibodies depending on it.
+  - `use_marker_names`: Logical scalar; default TRUE. Replace physical target IDs with cleaned biological marker names and standardized isotype names. Preserve original IDs in *_original columns. FALSE retains the input Infinity target/isotype IDs.
+  - `append_clone_to_duplicates`: Logical scalar; default TRUE. For duplicate cleaned antibody markers (case-insensitive across the full annotation), append cleaned Clone when available, otherwise WellID. FALSE uses WellID for duplicates. Remaining name collisions receive well and, if necessary, numeric suffixes. Used only with use_marker_names = TRUE.
+  - `show_marker`: Logical scalar; default TRUE. Show shortened marker names (renamed targets for isotype controls) on the final plate map.
+  - `show_values`: Logical scalar; default TRUE. Show minimum group counts on the final plate map. Both label flags FALSE produces unlabeled tiles.
+  - `marker_max_chars`: Integer scalar at least 4; default 12. Maximum final-plate marker-label width including truncation ellipsis.
+  - `label_size`: Positive numeric scalar; default 2.5. Text size on the final plate map.
   - `heatmap_colours`: Character vector of colors for the joint-cutoff heatmap. Default eight-color pale blue to purple gradient, also saved as cell_qc_palettes$plate_heatmap.
   - `verbose`: Logical scalar; default TRUE. Print selection counts, exclusions, required controls, group cell totals and annotation preview.
 - **Outputs:**
+  - `Well_annotation_named`: all annotation rows with biological names, duplicate flags, original IDs and renamed targets/control references.
+  - `Target_name_mapping`: per-well original-to-final name audit table, including marker, clone and biological names.
+  - `Selection_steps`: three-row counts for expected antibodies, antibody cell QC and combined antibody/isotype QC.
   - `Selection_summary`: One-row thresholds, selected/excluded antibody and marker counts, required isotypes, planned merged files, selected original files/events and retention percentage.
   - `Well_selection_QC`: All expected wells with manual exclusions, own/control QC, exact matches, selected flags, Selection_status and optional descriptive fluorescence fields.
   - `Exclusion_summary`: Excluded antibody counts by selection reason.
@@ -368,22 +378,27 @@ print(Plate_QC$plots$Plate_eligibility)
   - `Selected_markers`: Biological marker summaries with at least one selected antibody.
   - `Excluded_markers`: Biological marker summaries with no selected antibody.
   - `Selected_well_annotation`: Selected antibody and required-control rows with planned merged filenames and target mappings.
-  - `FCS_metadata_selected`: Technically usable original file rows for selected wells with Merged_filename and preserved FileID.
+  - `FCS_metadata_selected`: Technically usable original file rows for selected wells with Merged_filename, preserved FileID, original target IDs and refreshed well annotations/biological target columns matching the current annotation. Original file names, paths, biological groups and event counts remain file-level metadata.
   - `Infinity_annotation`: Two-column data.frame (Infinity_target, Infinity_isotype), with planned merged .fcs filenames as row names. Includes required self-referencing isotypes; every isotype target is present among selected targets.
   - `targets`: Character vector of selected Infinity targets named by planned merged filenames, in Infinity_annotation row order.
   - `isotypes`: Character vector of matched/control isotype target IDs with the same filenames and order as targets.
-  - `Merge_manifest`: Selected original-file identifiers, available paths/annotations, groups, event counts and destination Merged_filename. This describes intended merges only.
+  - `Merge_manifest`: Selected original-file identifiers, available paths/annotations, groups, event counts, original/final target IDs and destination Merged_filename. This describes intended merges only.
   - `Merged_file_summary`: Per-planned-file original-file count, biological group count, event total, marker/control annotations and minimum group count.
   - `Event_count_validation`: Selected well/group QC1 usable counts compared with counts summed from selected original files; Counts_match is validated TRUE.
   - `plots`: Named ggplot list: Antibody_cutoff, Isotype_cutoff, Joint_cutoff, Antibody_outcomes, Selection_steps, Marker_selection and Final_plate_selection.
-  - `Settings`: Expected groups/group columns, effective antibody/isotype thresholds, requested/effective total-cell minima, cutoff vectors, exclusions and heatmap colors.
+  - `Settings`: Expected groups/group columns, effective antibody/isotype thresholds, requested/effective total-cell minima, cutoff vectors, exclusions, name-handling settings, plate-label options and heatmap colors.
 
 ```r
 Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation, Fluorescence_QC = Fluorescence_QC)
 Selection_QC$Selection_summary
+Selection_QC$Target_name_mapping
 Selection_QC$Infinity_annotation
 Selection_QC$Merge_manifest
 ```
+
+- Use `use_marker_names = FALSE` to retain the previous physical target IDs.
+- Use `append_clone_to_duplicates = FALSE` to distinguish duplicate markers by well instead of clone.
+- `Well_annotation_named` is an audit output; retain the original annotation when reusing existing upstream QC objects.
 
 ## theme-cell
 

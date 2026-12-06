@@ -57,6 +57,12 @@ print(Plate_QC$plots$Plate_eligibility)
 Selection_QC <- qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation,
     Fluorescence_QC = Fluorescence_QC)
 Selection_QC$Selection_summary
+Selection_QC$Target_name_mapping
 Selection_QC$Infinity_annotation
 Selection_QC$Merge_manifest
 # No FCS files are merged or written by QC6.
+
+# Optional QC6 naming/display controls:
+# use_marker_names = FALSE keeps physical target IDs.
+# append_clone_to_duplicates = FALSE uses well suffixes for duplicate markers.
+# show_marker = FALSE, show_values = FALSE hides final plate tile labels.
