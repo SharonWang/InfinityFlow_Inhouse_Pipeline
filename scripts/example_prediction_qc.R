@@ -35,3 +35,14 @@ Background_correction_QC$Measured_staining_QC
 background_targets <- head(unique(Background_correction_QC$Background_QC$Target), 3)
 print(plot_background_targets(Background_correction_QC, Cell_recovery_QC,
     Pred_raw, Pred_bgc, targets = background_targets))
+
+# Post-InfinityFlow QC4: replace contrast labels with the two groups in your study.
+Group_difference_QC <- qc_group_difference(Cell_recovery_QC,
+    Prediction_accuracy_QC, Background_correction_QC, xp, Pred_raw, Pred_bgc,
+    Infinity_annotation = Selection_QC$Infinity_annotation,
+    group1 = "SI", group2 = "Colon")
+Group_difference_QC$Concordance_overview
+Group_difference_QC$Supported_tissue_differences
+p_signature <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)
+if (!is.null(p_signature)) print(p_signature)
+# Positive effects mean group2 > group1; candidates are descriptive, not replicate-level tests.

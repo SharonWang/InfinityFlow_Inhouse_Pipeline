@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes nineteen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes twenty-one functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -50,6 +50,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `plot_prediction_targets(Prediction_accuracy_QC, targets)` — plots chosen biological targets with group-specific held-out accuracy statistics.
 - `qc_background_correction(...)` — post-InfinityFlow QC3: checks the correction formula, measured staining, residual isotype association and retained variance.
 - `plot_background_targets(...)` — plots selected antibodies before/after correction using matched sampled cells and full-data correlation labels.
+- `qc_group_difference(...)` — post-InfinityFlow QC4: compares measured and predicted tissue effects before/after isotype correction.
+- `plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)` — ranks preliminary supported candidates per enriched group.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -156,11 +158,23 @@ print(plot_background_targets(Background_correction_QC, Cell_recovery_QC,
     Pred_raw, Pred_bgc, targets = c("CD3")))
 ```
 
+- Tissue differences are always `group2 - group1`; specify the two group labels explicitly.
+- Raw effects share the measured combined-group SD scale. Corrected effects use different measurement/prediction scales, so concordance assesses direction.
+- Supported candidates require QC2 pass in both groups and concordant population-corrected direction. They are preliminary signatures, not replicate-level significance tests.
+
+```r
+Group_difference_QC <- qc_group_difference(Cell_recovery_QC, Prediction_accuracy_QC,
+    Background_correction_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation,
+    group1 = "SI", group2 = "Colon")
+p_signature <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)
+if (!is.null(p_signature)) print(p_signature)
+```
+
 ## Organization
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all nineteen documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all twenty-one documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

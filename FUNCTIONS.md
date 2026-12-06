@@ -31,6 +31,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
   - [plot_prediction_targets()](#plot-prediction-targets) — Plot prediction accuracy for selected targets.
   - [qc_background_correction()](#qc-background-correction) — Post-InfinityFlow QC3: isotype background-correction diagnostics.
   - [plot_background_targets()](#plot-background-targets) — Plot individual antibody background correction.
+  - [qc_group_difference()](#qc-group-difference) — Post-InfinityFlow QC4: tissue-difference concordance.
+  - [plot_tissue_signature_candidates()](#plot-tissue-signature-candidates) — Plot preliminary tissue-associated protein signatures.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -641,6 +643,68 @@ p <- plot_background_targets(Background_correction_QC, Cell_recovery_QC, Pred_ra
 print(p)
 ```
 
+## qc-group-difference
+
+- **Function:** `qc_group_difference()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble and ggplot2. Computes median group2-minus-group1 differences and rank effects. Standardization uses the sample SD of concatenated finite values from both groups, not a within-group pooled SD. Raw held-out predictions are evaluated on paired finite original-well cells and use measured SD for comparison. Measured isotype adjustment subtracts matched-control group medians on an arcsinh scale. Corrected held-out effects require verified identity and complete finite values on those paired target cells. Population effects use all predicted cells in the two groups, not just the target well. Corrected concordance compares direction across different scales; mixed-scale MAE/bias are intentionally not reported. Candidate support requires QC2 pass in both groups and concordant population-corrected direction against full-input measured adjustment. These are descriptive preliminary signatures, not replicate-level differential tests. Writes no files or input matrices.
+- **Inputs:**
+  - `Cell_recovery_QC`: List from qc_cell_recovery() for the same run, including Input_metadata, Predicted_metadata, pred_idx and event/group/color Settings.
+  - `Prediction_accuracy_QC`: Matching qc_prediction_accuracy() result. Heldout_expression is rematched by EventKey, and Prediction_QC supplies group-specific raw-prediction support and pass flags.
+  - `Background_correction_QC`: Matching qc_background_correction() result supplying Background_QC and Correction_validation. A prior correction-validation pass and saved intercept/slope are required for keyless corrected inputs; supplied values are rechecked using those coefficients and the QC3 tolerance.
+  - `xp`: Original input matrix with raw exploratory_channel and unchanged event identities, in recovery input order. Raw measured values are transformed with asinh(x / cofactor) for control adjustment.
+  - `Pred_raw`: Uncorrected prediction matrix in recovery prediction order, containing unchanged event identifiers and all annotated filename columns. Own-well predictions must equal the values stored by prediction-accuracy QC.
+  - `Pred_bgc`: Corrected prediction matrix in the same row order, containing all antibody filename columns. If the event column exists, identity order is checked. Otherwise a passing per-antibody correction-validation result is required; unverifiable targets receive Not assessable corrected QC and a warning.
+  - `Infinity_annotation`: Data.frame with unique filenames as row names and unique nonmissing Infinity_target values plus Infinity_isotype. References must resolve to self-referencing isotype controls. At least one antibody target is required.
+  - `group1`: Character scalar; default "SI". First biological group in the contrast. Must differ from group2 and be present among predicted metadata groups and named colors.
+  - `group2`: Character scalar; default "Colon". Second biological group; all signed differences are group2 minus group1. Other groups are omitted from this contrast.
+  - `exploratory_channel`: Character scalar; default "PE-A". Raw measured exploratory channel in xp.
+  - `cofactor`: Positive numeric scalar; default 150. Applies to measured raw expression before antibody/control median comparisons; does not transform model predictions.
+  - `min_test_cells`: Integer scalar at least 3; default 20. Minimum finite cells in each contrast group for target-held-out and population effect support; also used for full-input antibody support.
+  - `min_isotype_cells`: Integer scalar at least 3; default 20. Minimum finite measured matched-isotype cells in each group for adjusted measured effects.
+  - `min_effect_raw_sd`: Nonnegative numeric scalar; default 0.1. Absolute raw standardized effects at or below this cutoff are Near zero. Raw prediction deltas are standardized by the held-out measured combined-group SD.
+  - `min_effect_asinh`: Nonnegative numeric scalar; default 0.1. Near-zero cutoff for measured arcsinh differences and measured isotype-adjusted differences.
+  - `min_effect_bgc_sd`: Nonnegative numeric scalar; default 0.1. Near-zero cutoff for corrected prediction differences standardized by their own combined-group SD.
+  - `colours`: NULL (default) inherits recovery-QC group colors; otherwise a named vector including both contrast groups. Returned for downstream candidate plots.
+  - `verbose`: Logical scalar; default TRUE. Print the contrast, concordance overview, effect summaries, correction direction changes and supported-candidate count.
+- **Outputs:**
+  - `Group_difference_QC`: One row per antibody with contrast identities; finite target/control support counts; measured/raw/adjusted held-out medians, deltas, standardized/rank effects and errors; BGC identity/completeness-based concordance; full-input adjusted reference and population raw/corrected effects; correction direction changes; joined per-group QC2/QC3 diagnostics and Tissue_difference_supported.
+  - `Concordance_summary`: Counts and percentages of Concordant, Direction reversed, near-zero, measured-only, predicted-only, insufficient and not-assessable outcomes for four held-out/population raw/corrected analyses.
+  - `Concordance_overview`: Per-analysis assessable and category counts, concordance percentage and direction-agreement percentage; near-zero and one-sided effects remain distinct categories.
+  - `Effect_summary`: Across-antibody Pearson/Spearman correlations for five effect comparisons, with assessed counts. Median absolute error/bias are returned only for comparable raw/rank scales; mixed corrected scales have NA error/bias.
+  - `Correction_direction_summary`: Counts of measured direction changes after isotype adjustment and predicted direction changes after correction.
+  - `Raw_concordant`: Antibody rows with concordant non-negligible raw held-out effects.
+  - `Raw_reversed`: Antibody rows with reversed raw held-out directions.
+  - `BGC_concordant`: Antibody rows with concordant corrected held-out direction and adequate measured/control support.
+  - `BGC_reversed`: Antibody rows with reversed corrected held-out direction.
+  - `Measured_reversed_after_adjustment`: Rows whose measured antibody contrast reverses after subtracting measured isotype contrast.
+  - `Predicted_reversed_after_correction`: Rows whose population prediction direction reverses after correction.
+  - `Supported_tissue_differences`: Rows passing QC2 in both groups and having Population_bgc_concordance equal to Concordant. This is the candidate plot input, not a statistical-significance call.
+  - `plots`: Named ggplot list: Raw_concordance, BGC_concordance, Population_raw, Population_bgc, Measured_adjustment, Predicted_adjustment, Concordance_summary and Rank_effect.
+  - `Settings`: Contrast groups, measured channel/cofactor, target/control support thresholds, three effect cutoffs, BGC_eventkey_checked and group colors.
+
+```r
+Group_difference_QC <- qc_group_difference(Cell_recovery_QC, Prediction_accuracy_QC, Background_correction_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation, group1 = "SI", group2 = "Colon")
+Group_difference_QC$Concordance_overview
+Group_difference_QC$Supported_tissue_differences
+```
+
+## plot-tissue-signature-candidates
+
+- **Function:** `plot_tissue_signature_candidates()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr and ggplot2; uses theme_cell(). Ranks finite standardized population-corrected differences among supported candidates. Positive effects are labeled group2-enriched; nonpositive effects are labeled group1-enriched. Displays signed effects ordered from negative to positive, with italic target labels and inherited group colors. No files are written and the QC result is unchanged.
+- **Inputs:**
+  - `Group_difference_QC`: List returned by qc_group_difference(), including Supported_tissue_differences and Settings$group1, group2 and colours.
+  - `top_n`: Positive integer scalar; default 15. Maximum targets retained per enriched group by absolute Population_bgc_std; ties do not increase the count.
+- **Outputs:**
+  - `return value`: A ggplot object showing up to top_n candidate targets per enriched group. If no finite supported candidates are available, prints a message and returns NULL.
+
+```r
+p <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)
+if (!is.null(p)) print(p)
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -670,6 +734,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - QC6 palettes: `selection_status`, `selection_cutoff`, `selection_steps`, `marker_selection`.
 - Post-InfinityFlow palettes: `prediction_status` and `prediction_accents`; group colors are generated/inherited and returned in Settings.
 - Post-InfinityFlow background colors: `background_before_after` and `background_accents`.
+- Tissue-difference palettes: `tissue_concordance` and `tissue_rank_support`.
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.

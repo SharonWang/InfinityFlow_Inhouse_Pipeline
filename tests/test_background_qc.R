@@ -65,5 +65,6 @@ test_background_qc <- function(recovery, xp, scaled, pred, annotation) {
         for (p in result$plots) if (!is.null(p)) suppressWarnings(ggplot2::ggplot_build(p))
     }
     suppressWarnings(ggplot2::ggplot_build(scatter))
+    test_group_difference(recovery, xp, pred, annotation)
     cat("PASS: background-correction formula, event alignment, staining separation and target sampling plots\n")
 }

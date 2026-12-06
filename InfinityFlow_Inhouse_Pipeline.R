@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all nineteen functions and cell_qc_palettes.
+# Source this file once to load all twenty-one functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -137,6 +137,18 @@ cell_qc_palettes$prediction_accents <- c(reference = "#999999", secondary_refere
 # Post-InfinityFlow background-comparison colors.
 cell_qc_palettes$background_before_after <- c(Before = "#8C96C6", After = "#69A9A4")
 cell_qc_palettes$background_accents <- c(reference = "#999999", residual = "#D87A91", paired_line = "#BDBDBD")
+
+# Post-InfinityFlow tissue-concordance colors.
+cell_qc_palettes$tissue_concordance <- c(
+    "Concordant" = "#69A9A4",
+    "Direction reversed" = "#D87A91",
+    "Both near zero" = "#D5D8DB",
+    "Measured difference only" = "#8C96C6",
+    "Predicted difference only" = "#D5A54E",
+    "Insufficient cells" = "#BDBDBD",
+    "Not assessable" = "#777777"
+)
+cell_qc_palettes$tissue_rank_support <- c("TRUE" = "#69A9A4", "FALSE" = "#D5D8DB")
 
 # ============================================================
 # theme_cell
@@ -17199,4 +17211,1753 @@ plot_background_targets <- function(
         ggplot2::theme(
             legend.position = "none"
         )
+}
+
+# ============================================================
+# Post-InfinityFlow QC4: tissue-difference concordance
+# ============================================================
+
+#' Post-InfinityFlow QC4: tissue-difference concordance
+#'
+#' @description Requires dplyr, tidyr, tibble and ggplot2. Computes median group2-minus-group1
+#'   differences and rank effects. Standardization uses the sample SD of concatenated finite
+#'   values from both groups, not a within-group pooled SD. Raw held-out predictions are
+#'   evaluated on paired finite original-well cells and use measured SD for comparison. Measured
+#'   isotype adjustment subtracts matched-control group medians on an arcsinh scale. Corrected
+#'   held-out effects require verified identity and complete finite values on those paired
+#'   target cells. Population effects use all predicted cells in the two groups, not just the
+#'   target well. Corrected concordance compares direction across different scales; mixed-scale
+#'   MAE/bias are intentionally not reported. Candidate support requires QC2 pass in both groups
+#'   and concordant population-corrected direction against full-input measured adjustment. These
+#'   are descriptive preliminary signatures, not replicate-level differential tests. Writes no
+#'   files or input matrices.
+#' @details For a keyless corrected matrix, a prior QC3 pass is necessary but not
+#'   sufficient: supplied values are rechecked against current raw predictions and
+#'   saved QC3 intercept/slope with the QC3 validation tolerance (default 1e-6 if
+#'   absent). Missing coefficients or disagreements mark that target unassessable.
+#'   At least one antibody target must be present in Infinity_annotation.
+#' @param Cell_recovery_QC List from qc_cell_recovery() for the same run, including
+#'   Input_metadata, Predicted_metadata, pred_idx and event/group/color Settings.
+#' @param Prediction_accuracy_QC Matching qc_prediction_accuracy() result. Heldout_expression is
+#'   rematched by EventKey, and Prediction_QC supplies group-specific raw-prediction support and
+#'   pass flags.
+#' @param Background_correction_QC Matching qc_background_correction() result supplying
+#'   Background_QC and Correction_validation. Correction-validation pass is used as an alignment
+#'   fallback per target when Pred_bgc lacks event identifiers.
+#' @param xp Original input matrix with raw exploratory_channel and unchanged event identities,
+#'   in recovery input order. Raw measured values are transformed with asinh(x / cofactor) for
+#'   control adjustment.
+#' @param Pred_raw Uncorrected prediction matrix in recovery prediction order, containing
+#'   unchanged event identifiers and all annotated filename columns. Own-well predictions must
+#'   equal the values stored by prediction-accuracy QC.
+#' @param Pred_bgc Corrected prediction matrix in the same row order, containing all antibody
+#'   filename columns. If the event column exists, identity order is checked. Otherwise a
+#'   passing per-antibody correction-validation result is required; unverifiable targets receive
+#'   Not assessable corrected QC and a warning.
+#' @param Infinity_annotation Data.frame with unique filenames as row names and unique
+#'   nonmissing Infinity_target values plus Infinity_isotype. References must resolve to
+#'   self-referencing isotype controls.
+#' @param group1 Character scalar; default "SI". First biological group in the contrast. Must
+#'   differ from group2 and be present among predicted metadata groups and named colors.
+#' @param group2 Character scalar; default "Colon". Second biological group; all signed
+#'   differences are group2 minus group1. Other groups are omitted from this contrast.
+#' @param exploratory_channel Character scalar; default "PE-A". Raw measured exploratory channel
+#'   in xp.
+#' @param cofactor Positive numeric scalar; default 150. Applies to measured raw expression
+#'   before antibody/control median comparisons; does not transform model predictions.
+#' @param min_test_cells Integer scalar at least 3; default 20. Minimum finite cells in each
+#'   contrast group for target-held-out and population effect support; also used for full-input
+#'   antibody support.
+#' @param min_isotype_cells Integer scalar at least 3; default 20. Minimum finite measured
+#'   matched-isotype cells in each group for adjusted measured effects.
+#' @param min_effect_raw_sd Nonnegative numeric scalar; default 0.1. Absolute raw standardized
+#'   effects at or below this cutoff are Near zero. Raw prediction deltas are standardized by
+#'   the held-out measured combined-group SD.
+#' @param min_effect_asinh Nonnegative numeric scalar; default 0.1. Near-zero cutoff for
+#'   measured arcsinh differences and measured isotype-adjusted differences.
+#' @param min_effect_bgc_sd Nonnegative numeric scalar; default 0.1. Near-zero cutoff for
+#'   corrected prediction differences standardized by their own combined-group SD.
+#' @param colours NULL (default) inherits recovery-QC group colors; otherwise a named vector
+#'   including both contrast groups. Returned for downstream candidate plots.
+#' @param verbose Logical scalar; default TRUE. Print the contrast, concordance overview, effect
+#'   summaries, correction direction changes and supported-candidate count.
+#' @return A named list containing:
+#' \describe{
+#' \item{Group_difference_QC}{One row per antibody with contrast identities; finite
+#'   target/control support counts; measured/raw/adjusted held-out medians, deltas,
+#'   standardized/rank effects and errors; BGC identity/completeness-based concordance;
+#'   full-input adjusted reference and population raw/corrected effects; correction direction
+#'   changes; joined per-group QC2/QC3 diagnostics and Tissue_difference_supported.}
+#' \item{Concordance_summary}{Counts and percentages of Concordant, Direction reversed,
+#'   near-zero, measured-only, predicted-only, insufficient and not-assessable outcomes for four
+#'   held-out/population raw/corrected analyses.}
+#' \item{Concordance_overview}{Per-analysis assessable and category counts, concordance
+#'   percentage and direction-agreement percentage; near-zero and one-sided effects remain
+#'   distinct categories.}
+#' \item{Effect_summary}{Across-antibody Pearson/Spearman correlations for five effect
+#'   comparisons, with assessed counts. Median absolute error/bias are returned only for
+#'   comparable raw/rank scales; mixed corrected scales have NA error/bias.}
+#' \item{Correction_direction_summary}{Counts of measured direction changes after isotype
+#'   adjustment and predicted direction changes after correction.}
+#' \item{Raw_concordant}{Antibody rows with concordant non-negligible raw held-out effects.}
+#' \item{Raw_reversed}{Antibody rows with reversed raw held-out directions.}
+#' \item{BGC_concordant}{Antibody rows with concordant corrected held-out direction and adequate
+#'   measured/control support.}
+#' \item{BGC_reversed}{Antibody rows with reversed corrected held-out direction.}
+#' \item{Measured_reversed_after_adjustment}{Rows whose measured antibody contrast reverses
+#'   after subtracting measured isotype contrast.}
+#' \item{Predicted_reversed_after_correction}{Rows whose population prediction direction
+#'   reverses after correction.}
+#' \item{Supported_tissue_differences}{Rows passing QC2 in both groups and having
+#'   Population_bgc_concordance equal to Concordant. This is the candidate plot input, not a
+#'   statistical-significance call.}
+#' \item{plots}{Named ggplot list: Raw_concordance, BGC_concordance, Population_raw,
+#'   Population_bgc, Measured_adjustment, Predicted_adjustment, Concordance_summary and
+#'   Rank_effect.}
+#' \item{Settings}{Contrast groups, measured channel/cofactor, target/control support
+#'   thresholds, three effect cutoffs, BGC_eventkey_checked and group colors.}
+#' }
+#' @examples
+#' \dontrun{
+#' Group_difference_QC <- qc_group_difference(Cell_recovery_QC, Prediction_accuracy_QC, Background_correction_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation, group1 = "SI", group2 = "Colon")
+#' Group_difference_QC$Concordance_overview
+#' Group_difference_QC$Supported_tissue_differences
+#' }
+qc_group_difference <- function(
+    Cell_recovery_QC,
+    Prediction_accuracy_QC,
+    Background_correction_QC,
+    xp,
+    Pred_raw,
+    Pred_bgc,
+    Infinity_annotation,
+    group1 = "SI",
+    group2 = "Colon",
+    exploratory_channel = "PE-A",
+    cofactor = 150,
+    min_test_cells = 20L,
+    min_isotype_cells = 20L,
+    min_effect_raw_sd = 0.1,
+    min_effect_asinh = 0.1,
+    min_effect_bgc_sd = 0.1,
+    colours = NULL,
+    verbose = TRUE
+) {
+    # Local dependencies support loading the entire pipeline with one source().
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Retrieve QC1-QC3 outputs
+    # --------------------------------------------------------
+    input_meta <- Cell_recovery_QC$Input_metadata
+    pred_meta <- Cell_recovery_QC$Predicted_metadata
+    pred_idx <- Cell_recovery_QC$pred_idx
+    event_col <- Cell_recovery_QC$Settings$event_col
+    Heldout_expression <-
+        Prediction_accuracy_QC$Heldout_expression
+    Prediction_QC <-
+        Prediction_accuracy_QC$Prediction_QC
+    Background_QC <-
+        Background_correction_QC$Background_QC
+    GROUP_ORDER <- c(group1, group2)
+    if (is.null(colours)) {
+        colours <- Cell_recovery_QC$Settings$colours
+    }
+    stopifnot(
+        group1 != group2,
+        all(GROUP_ORDER %in% pred_meta$Group),
+        all(GROUP_ORDER %in% names(colours)),
+        min_test_cells >= 3L,
+        min_isotype_cells >= 3L,
+        cofactor > 0,
+        min_effect_raw_sd >= 0,
+        min_effect_asinh >= 0,
+        min_effect_bgc_sd >= 0
+    )
+    # --------------------------------------------------------
+    # 2. Prepare antibody annotation
+    # --------------------------------------------------------
+    annotation <- tibble::tibble(
+        Filename = rownames(Infinity_annotation),
+        Target = as.character(
+            Infinity_annotation$Infinity_target
+        ),
+        Isotype = as.character(
+            Infinity_annotation$Infinity_isotype
+        )
+    )
+    stopifnot(
+        !anyNA(annotation),
+        !anyDuplicated(annotation$Filename),
+        !anyDuplicated(annotation$Target),
+        all(annotation$Isotype %in% annotation$Target)
+    )
+    annotation <- annotation %>%
+        dplyr::mutate(
+            Type = dplyr::if_else(
+                Target == Isotype,
+                "Isotype",
+                "Antibody"
+            ),
+            Isotype_filename = Filename[
+                match(Isotype, Target)
+            ]
+        )
+    stopifnot(
+        !anyNA(annotation$Isotype_filename),
+        all(
+            annotation$Type[
+                match(
+                    annotation$Isotype_filename,
+                    annotation$Filename
+                )
+            ] == "Isotype"
+        )
+    )
+    antibody_annotation <- annotation %>%
+        dplyr::filter(Type == "Antibody")
+    if (!nrow(antibody_annotation)) {
+        stop("Infinity_annotation must contain at least one antibody target.")
+    }
+    # --------------------------------------------------------
+    # 3. Validate data alignment
+    # --------------------------------------------------------
+    stopifnot(
+        exploratory_channel %in% colnames(xp),
+        event_col %in% colnames(xp),
+        event_col %in% colnames(Pred_raw),
+        all(
+            annotation$Filename %in% colnames(Pred_raw)
+        ),
+        all(
+            antibody_annotation$Filename %in%
+                colnames(Pred_bgc)
+        ),
+        nrow(xp) == nrow(input_meta),
+        nrow(Pred_raw) == nrow(pred_meta),
+        nrow(Pred_bgc) == nrow(pred_meta),
+        length(pred_idx) == nrow(pred_meta),
+        !anyDuplicated(pred_meta[[event_col]]),
+        !anyDuplicated(Heldout_expression$EventKey),
+        identical(
+            as.numeric(xp[, event_col]),
+            as.numeric(input_meta[[event_col]])
+        ),
+        identical(
+            as.numeric(Pred_raw[, event_col]),
+            as.numeric(pred_meta[[event_col]])
+        ),
+        identical(
+            as.numeric(xp[pred_idx, event_col]),
+            as.numeric(pred_meta[[event_col]])
+        ),
+        all(pred_meta$Testing),
+        !any(pred_meta$Training)
+    )
+    # Align QC2 held-out measurements to prediction rows.
+    heldout_idx <- match(
+        pred_meta[[event_col]],
+        Heldout_expression$EventKey
+    )
+    stopifnot(!anyNA(heldout_idx))
+    Heldout_expression <- Heldout_expression[
+        heldout_idx,
+        ,
+        drop = FALSE
+    ]
+    stopifnot(
+        all(
+            Heldout_expression$EventKey ==
+                pred_meta[[event_col]]
+        ),
+        all(
+            Heldout_expression$Filename ==
+                pred_meta$Merged_filename
+        ),
+        all(
+            Heldout_expression$Group ==
+                as.character(pred_meta$Group)
+        )
+    )
+    # --------------------------------------------------------
+    # 4. Validate background-corrected matrix alignment
+    # --------------------------------------------------------
+    bgc_eventkey_checked <-
+        event_col %in% colnames(Pred_bgc)
+    if (bgc_eventkey_checked) {
+        stopifnot(
+            identical(
+                as.numeric(Pred_bgc[, event_col]),
+                as.numeric(pred_meta[[event_col]])
+            )
+        )
+    }
+    # If Pred_bgc does not retain EventKey, use the numerical
+    # correction validation already performed in QC3.
+    Correction_validation <-
+        Background_correction_QC$Correction_validation
+    bgc_alignment <- setNames(
+        rep(bgc_eventkey_checked, nrow(antibody_annotation)),
+        antibody_annotation$Filename
+    )
+    if (!bgc_eventkey_checked) {
+        if (!is.null(Correction_validation)) {
+            validation_idx <- match(
+                antibody_annotation$Filename,
+                Correction_validation$Filename
+            )
+            bgc_alignment[] <-
+                Correction_validation$
+                    Correction_validation_pass[
+                        validation_idx
+                    ] %in% TRUE
+            # A previous validation flag does not bind a newly supplied keyless
+            # matrix to the old row order. Recheck its values using the saved fit.
+            has_coefficients <- all(c("Correction_intercept", "Correction_slope") %in%
+                                    colnames(Correction_validation))
+            if (!has_coefficients) bgc_alignment[] <- FALSE
+            tolerance <- Background_correction_QC$Settings$validation_tolerance
+            if (is.null(tolerance)) tolerance <- 1e-6
+            stopifnot(length(tolerance) == 1L, is.finite(tolerance), tolerance > 0)
+            for (i in which(bgc_alignment)) {
+                fit_row <- validation_idx[i]
+                intercept <- Correction_validation$Correction_intercept[fit_row]
+                slope <- Correction_validation$Correction_slope[fit_row]
+                if (!is.finite(intercept) || !is.finite(slope)) {
+                    bgc_alignment[i] <- FALSE
+                    next
+                }
+                ab_file <- antibody_annotation$Filename[i]
+                iso_file <- antibody_annotation$Isotype_filename[i]
+                expected <- (as.numeric(Pred_raw[, ab_file]) -
+                    slope * as.numeric(Pred_raw[, iso_file]) - intercept) / sqrt(slope^2 + 1)
+                observed <- as.numeric(Pred_bgc[, ab_file])
+                keep <- is.finite(expected) & is.finite(observed)
+                bgc_alignment[i] <- any(keep) &&
+                    identical(is.finite(expected), is.finite(observed)) &&
+                    all(abs(expected[keep] - observed[keep]) <=
+                        tolerance * pmax(1, abs(expected[keep])))
+            }
+        }
+        if (any(!bgc_alignment)) {
+            warning(
+                "Corrected matrix alignment could not be ",
+                "verified for ",
+                sum(!bgc_alignment),
+                " antibodies. Corrected-expression QC ",
+                "will be skipped for these antibodies."
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 5. Retrieve measured PE fluorescence
+    #
+    # Original fluorescence on a common asinh scale.
+    # --------------------------------------------------------
+    Measured_PE_raw <- as.numeric(
+        xp[, exploratory_channel]
+    )
+    Measured_PE_asinh <- asinh(
+        Measured_PE_raw / cofactor
+    )
+    Heldout_expression$Measured_asinh <-
+        Measured_PE_asinh[pred_idx]
+    Heldout_expression$Group <-
+        as.character(Heldout_expression$Group)
+    pred_groups <- as.character(pred_meta$Group)
+    input_groups <- as.character(input_meta$Group)
+    heldout_indices <- split(
+        seq_len(nrow(Heldout_expression)),
+        Heldout_expression$Filename
+    )
+    input_indices <- split(
+        seq_len(nrow(input_meta)),
+        input_meta$Merged_filename
+    )
+    population_idx <- which(
+        pred_groups %in% GROUP_ORDER
+    )
+    # --------------------------------------------------------
+    # 6. Internal statistical functions
+    # --------------------------------------------------------
+    safe_median <- function(x) {
+        x <- x[is.finite(x)]
+        if (length(x)) {
+            median(x)
+        } else {
+            NA_real_
+        }
+    }
+    safe_cor <- function(x, y, method = "spearman") {
+        keep <- is.finite(x) & is.finite(y)
+        x <- x[keep]
+        y <- y[keep]
+        if (
+            length(x) < 3L ||
+            !isTRUE(stats::sd(x) > 0) ||
+            !isTRUE(stats::sd(y) > 0)
+        ) {
+            return(NA_real_)
+        }
+        stats::cor(x, y, method = method)
+    }
+    safe_standardize <- function(delta, scale) {
+        if (!is.finite(delta) || !is.finite(scale)) {
+            return(NA_real_)
+        }
+        if (scale > 0) {
+            return(delta / scale)
+        }
+        if (scale == 0 && delta == 0) {
+            return(0)
+        }
+        NA_real_
+    }
+    # Median difference and rank-based effect size.
+    #
+    # Rank_effect ranges from -1 to 1:
+    # positive = group2 higher
+    # negative = group1 higher
+    calculate_effect <- function(expression, groups) {
+        keep <- is.finite(expression) &
+            groups %in% GROUP_ORDER
+        expression <- expression[keep]
+        groups <- groups[keep]
+        x <- expression[groups == group1]
+        y <- expression[groups == group2]
+        n1 <- length(x)
+        n2 <- length(y)
+        median1 <- safe_median(x)
+        median2 <- safe_median(y)
+        delta <- median2 - median1
+        pooled_sd <- if (n1 + n2 >= 2L) {
+            stats::sd(c(x, y))
+        } else {
+            NA_real_
+        }
+        rank_effect <- NA_real_
+        if (n1 > 0L && n2 > 0L) {
+            ranks <- rank(
+                c(x, y),
+                ties.method = "average"
+            )
+            y_ranks <- ranks[
+                n1 + seq_len(n2)
+            ]
+            auc <- (
+                sum(y_ranks) -
+                    as.double(n2) * (n2 + 1) / 2
+            ) / (
+                as.double(n1) * n2
+            )
+            rank_effect <- 2 * auc - 1
+        }
+        list(
+            N_group1 = n1,
+            N_group2 = n2,
+            Median_group1 = median1,
+            Median_group2 = median2,
+            Difference = delta,
+            Pooled_SD = pooled_sd,
+            Standardized_difference =
+                safe_standardize(delta, pooled_sd),
+            Rank_effect = rank_effect
+        )
+    }
+    sufficient_cells <- function(
+        effect,
+        cutoff = min_test_cells
+    ) {
+        effect$N_group1 >= cutoff &&
+            effect$N_group2 >= cutoff
+    }
+    # Classify direction while avoiding arbitrary sign changes
+    # for differences extremely close to zero.
+    get_direction <- function(delta, cutoff) {
+        if (!is.finite(delta)) {
+            return(NA_character_)
+        }
+        if (abs(delta) <= cutoff) {
+            return("Near zero")
+        }
+        if (delta > 0) {
+            return(paste0(group2, " higher"))
+        }
+        paste0(group1, " higher")
+    }
+    classify_concordance <- function(
+        measured,
+        predicted,
+        measured_cutoff,
+        predicted_cutoff,
+        sufficient = TRUE
+    ) {
+        if (!isTRUE(sufficient)) {
+            return("Insufficient cells")
+        }
+        if (
+            !is.finite(measured) ||
+            !is.finite(predicted)
+        ) {
+            return("Not assessable")
+        }
+        measured_direction <- get_direction(
+            measured,
+            measured_cutoff
+        )
+        predicted_direction <- get_direction(
+            predicted,
+            predicted_cutoff
+        )
+        if (
+            measured_direction == "Near zero" &&
+            predicted_direction == "Near zero"
+        ) {
+            return("Both near zero")
+        }
+        if (measured_direction == "Near zero") {
+            return("Predicted difference only")
+        }
+        if (predicted_direction == "Near zero") {
+            return("Measured difference only")
+        }
+        if (measured_direction == predicted_direction) {
+            return("Concordant")
+        }
+        "Direction reversed"
+    }
+    # --------------------------------------------------------
+    # 7. Evaluate each exploratory antibody
+    # --------------------------------------------------------
+    Results_list <- vector(
+        "list",
+        nrow(antibody_annotation)
+    )
+    for (i in seq_len(nrow(antibody_annotation))) {
+        ab_file <- antibody_annotation$Filename[i]
+        iso_file <- antibody_annotation$Isotype_filename[i]
+        target <- antibody_annotation$Target[i]
+        # ----------------------------------------------------
+        # 7.1. Identify held-out cells from original wells
+        # ----------------------------------------------------
+        ab_idx <- heldout_indices[[ab_file]]
+        iso_idx <- heldout_indices[[iso_file]]
+        if (is.null(ab_idx)) {
+            ab_idx <- integer(0)
+        }
+        if (is.null(iso_idx)) {
+            iso_idx <- integer(0)
+        }
+        ab_idx <- ab_idx[
+            pred_groups[ab_idx] %in% GROUP_ORDER
+        ]
+        iso_idx <- iso_idx[
+            pred_groups[iso_idx] %in% GROUP_ORDER
+        ]
+        # ----------------------------------------------------
+        # 7.2. Raw measured and predicted differences
+        #
+        # Compare exactly the same held-out antibody cells.
+        # ----------------------------------------------------
+        measured <- Heldout_expression$Measured[ab_idx]
+        predicted <- as.numeric(
+            Pred_raw[ab_idx, ab_file]
+        )
+        stopifnot(
+            isTRUE(all.equal(
+                predicted,
+                as.numeric(
+                    Heldout_expression$Predicted[ab_idx]
+                ),
+                check.attributes = FALSE
+            ))
+        )
+        keep <- is.finite(measured) &
+            is.finite(predicted) &
+            is.finite(
+                Heldout_expression$Measured_asinh[ab_idx]
+            )
+        ab_idx <- ab_idx[keep]
+        measured <- measured[keep]
+        predicted <- predicted[keep]
+        ab_groups <- pred_groups[ab_idx]
+        Measured_effect <- calculate_effect(
+            measured,
+            ab_groups
+        )
+        Predicted_effect <- calculate_effect(
+            predicted,
+            ab_groups
+        )
+        Sufficient_raw <-
+            sufficient_cells(Measured_effect)
+        # Use the same measured SD as denominator for both.
+        # This permits direct magnitude comparison.
+        Measured_raw_std <-
+            Measured_effect$Standardized_difference
+        Predicted_raw_std <- safe_standardize(
+            Predicted_effect$Difference,
+            Measured_effect$Pooled_SD
+        )
+        Raw_concordance <- classify_concordance(
+            measured = Measured_raw_std,
+            predicted = Predicted_raw_std,
+            measured_cutoff = min_effect_raw_sd,
+            predicted_cutoff = min_effect_raw_sd,
+            sufficient = Sufficient_raw
+        )
+        # ----------------------------------------------------
+        # 7.3. Measured antibody and isotype differences
+        #
+        # Calculate using the common asinh transformation.
+        # ----------------------------------------------------
+        Measured_ab_asinh <- calculate_effect(
+            Heldout_expression$Measured_asinh[ab_idx],
+            pred_groups[ab_idx]
+        )
+        Measured_iso_asinh <- calculate_effect(
+            Heldout_expression$Measured_asinh[iso_idx],
+            pred_groups[iso_idx]
+        )
+        Sufficient_isotype <- sufficient_cells(
+            Measured_iso_asinh,
+            cutoff = min_isotype_cells
+        )
+        Adjusted_group1 <-
+            Measured_ab_asinh$Median_group1 -
+            Measured_iso_asinh$Median_group1
+        Adjusted_group2 <-
+            Measured_ab_asinh$Median_group2 -
+            Measured_iso_asinh$Median_group2
+        Measured_adjusted_difference <-
+            Adjusted_group2 - Adjusted_group1
+        Measured_adjusted_supported <-
+            sufficient_cells(Measured_ab_asinh) &&
+            Sufficient_isotype
+        # ----------------------------------------------------
+        # 7.4. Background-corrected differences
+        #
+        # Evaluate corrected predictions in the same original
+        # held-out antibody cells.
+        # ----------------------------------------------------
+        BGC_alignment_pass <- unname(
+            bgc_alignment[ab_file]
+        )
+        bgc_own <- if (BGC_alignment_pass) {
+            as.numeric(
+                Pred_bgc[ab_idx, ab_file]
+            )
+        } else {
+            rep(NA_real_, length(ab_idx))
+        }
+        BGC_effect <- calculate_effect(
+            bgc_own,
+            ab_groups
+        )
+        BGC_complete <-
+            BGC_alignment_pass &&
+            length(bgc_own) > 0L &&
+            all(is.finite(bgc_own))
+        BGC_concordance <- if (!BGC_alignment_pass) {
+            "Not assessable"
+        } else if (!BGC_complete) {
+            "Not assessable"
+        } else {
+            classify_concordance(
+                measured = Measured_adjusted_difference,
+                predicted =
+                    BGC_effect$Standardized_difference,
+                measured_cutoff = min_effect_asinh,
+                predicted_cutoff = min_effect_bgc_sd,
+                sufficient =
+                    Measured_adjusted_supported &&
+                    sufficient_cells(BGC_effect)
+            )
+        }
+        # ----------------------------------------------------
+        # 7.5. Tissue differences using all original input cells
+        #
+        # Useful when the matched isotype well contains too few
+        # held-out cells for a stable median.
+        #
+        # This is descriptive, not independent validation.
+        # ----------------------------------------------------
+        ab_input_idx <- input_indices[[ab_file]]
+        iso_input_idx <- input_indices[[iso_file]]
+        Full_input_ab <- calculate_effect(
+            Measured_PE_asinh[ab_input_idx],
+            input_groups[ab_input_idx]
+        )
+        Full_input_iso <- calculate_effect(
+            Measured_PE_asinh[iso_input_idx],
+            input_groups[iso_input_idx]
+        )
+        Full_input_adjusted_difference <-
+            Full_input_ab$Difference -
+            Full_input_iso$Difference
+        Full_input_supported <-
+            sufficient_cells(Full_input_ab) &&
+            sufficient_cells(
+                Full_input_iso,
+                cutoff = min_isotype_cells
+            )
+        # ----------------------------------------------------
+        # 7.6. Tissue differences across all predicted cells
+        #
+        # This is the population used in downstream analysis.
+        # ----------------------------------------------------
+        Population_raw <- calculate_effect(
+            as.numeric(
+                Pred_raw[population_idx, ab_file]
+            ),
+            pred_groups[population_idx]
+        )
+        Population_bgc <- calculate_effect(
+            if (BGC_alignment_pass) {
+                as.numeric(
+                    Pred_bgc[population_idx, ab_file]
+                )
+            } else {
+                rep(NA_real_, length(population_idx))
+            },
+            pred_groups[population_idx]
+        )
+        Population_raw_std <- safe_standardize(
+            Population_raw$Difference,
+            Measured_effect$Pooled_SD
+        )
+        Population_raw_concordance <-
+            classify_concordance(
+                measured = Measured_raw_std,
+                predicted = Population_raw_std,
+                measured_cutoff = min_effect_raw_sd,
+                predicted_cutoff = min_effect_raw_sd,
+                sufficient =
+                    Sufficient_raw &&
+                    sufficient_cells(Population_raw)
+            )
+        Population_bgc_concordance <-
+            if (!BGC_alignment_pass) {
+                "Not assessable"
+            } else {
+                classify_concordance(
+                    measured =
+                        Full_input_adjusted_difference,
+                    predicted =
+                        Population_bgc$
+                            Standardized_difference,
+                    measured_cutoff =
+                        min_effect_asinh,
+                    predicted_cutoff =
+                        min_effect_bgc_sd,
+                    sufficient =
+                        Full_input_supported &&
+                        sufficient_cells(Population_bgc)
+                )
+            }
+        # ----------------------------------------------------
+        # 7.7. Check changes introduced by correction
+        # ----------------------------------------------------
+        Measured_direction_change <- classify_concordance(
+            measured = Measured_ab_asinh$Difference,
+            predicted = Measured_adjusted_difference,
+            measured_cutoff = min_effect_asinh,
+            predicted_cutoff = min_effect_asinh,
+            sufficient = Measured_adjusted_supported
+        )
+        Predicted_direction_change <- if (
+            !BGC_alignment_pass
+        ) {
+            "Not assessable"
+        } else {
+            classify_concordance(
+                measured = Population_raw_std,
+                predicted =
+                    Population_bgc$Standardized_difference,
+                measured_cutoff = min_effect_raw_sd,
+                predicted_cutoff = min_effect_bgc_sd,
+                sufficient =
+                    sufficient_cells(Population_raw) &&
+                    sufficient_cells(Population_bgc)
+            )
+        }
+        # ----------------------------------------------------
+        # 7.8. Retrieve QC2 and QC3 annotations
+        # ----------------------------------------------------
+        q2 <- Prediction_QC %>%
+            dplyr::filter(
+                Filename == ab_file,
+                Group %in% GROUP_ORDER
+            )
+        q3 <- Background_QC %>%
+            dplyr::filter(
+                Filename == ab_file,
+                Group %in% GROUP_ORDER
+            )
+        q2 <- q2[
+            match(GROUP_ORDER, q2$Group),
+            ,
+            drop = FALSE
+        ]
+        q3 <- q3[
+            match(GROUP_ORDER, q3$Group),
+            ,
+            drop = FALSE
+        ]
+        stopifnot(
+            identical(
+                as.character(q2$Group),
+                GROUP_ORDER
+            ),
+            identical(
+                as.character(q3$Group),
+                GROUP_ORDER
+            )
+        )
+        # ----------------------------------------------------
+        # 7.9. Collect final antibody-level metrics
+        # ----------------------------------------------------
+        Results_list[[i]] <- tibble::tibble(
+            Filename = ab_file,
+            Target = target,
+            Isotype =
+                antibody_annotation$Isotype[i],
+            Isotype_filename = iso_file,
+            Group1 = group1,
+            Group2 = group2,
+            N_Test_group1 =
+                Measured_effect$N_group1,
+            N_Test_group2 =
+                Measured_effect$N_group2,
+            N_Isotype_test_group1 =
+                Measured_iso_asinh$N_group1,
+            N_Isotype_test_group2 =
+                Measured_iso_asinh$N_group2,
+            Sufficient_raw_cells =
+                Sufficient_raw,
+            Sufficient_isotype_cells =
+                Sufficient_isotype,
+            # Measured and predicted raw logicle expression
+            Measured_median_group1 =
+                Measured_effect$Median_group1,
+            Measured_median_group2 =
+                Measured_effect$Median_group2,
+            Predicted_median_group1 =
+                Predicted_effect$Median_group1,
+            Predicted_median_group2 =
+                Predicted_effect$Median_group2,
+            Measured_raw_difference =
+                Measured_effect$Difference,
+            Predicted_raw_difference =
+                Predicted_effect$Difference,
+            Raw_difference_error =
+                Predicted_effect$Difference -
+                Measured_effect$Difference,
+            Measured_raw_std =
+                Measured_raw_std,
+            Predicted_raw_std =
+                Predicted_raw_std,
+            Standardized_difference_error =
+                Predicted_raw_std -
+                Measured_raw_std,
+            Measured_rank_effect =
+                Measured_effect$Rank_effect,
+            Predicted_rank_effect =
+                Predicted_effect$Rank_effect,
+            Raw_concordance =
+                Raw_concordance,
+            # Measured signal above isotype
+            Measured_ab_asinh_difference =
+                Measured_ab_asinh$Difference,
+            Measured_isotype_asinh_difference =
+                Measured_iso_asinh$Difference,
+            Adjusted_group1 =
+                Adjusted_group1,
+            Adjusted_group2 =
+                Adjusted_group2,
+            Measured_adjusted_difference =
+                Measured_adjusted_difference,
+            Measured_adjusted_supported =
+                Measured_adjusted_supported,
+            # Background-corrected predictions
+            N_BGC_group1 =
+                BGC_effect$N_group1,
+            N_BGC_group2 =
+                BGC_effect$N_group2,
+            BGC_difference =
+                BGC_effect$Difference,
+            BGC_std =
+                BGC_effect$Standardized_difference,
+            BGC_rank_effect =
+                BGC_effect$Rank_effect,
+            BGC_concordance =
+                BGC_concordance,
+            BGC_alignment_pass =
+                BGC_alignment_pass,
+            # All original input cells
+            Full_input_ab_difference =
+                Full_input_ab$Difference,
+            Full_input_isotype_difference =
+                Full_input_iso$Difference,
+            Full_input_adjusted_difference =
+                Full_input_adjusted_difference,
+            Full_input_supported =
+                Full_input_supported,
+            # All predicted cells
+            Population_raw_difference =
+                Population_raw$Difference,
+            Population_raw_std =
+                Population_raw_std,
+            Population_bgc_difference =
+                Population_bgc$Difference,
+            Population_bgc_std =
+                Population_bgc$
+                    Standardized_difference,
+            Population_bgc_rank_effect =
+                Population_bgc$Rank_effect,
+            Population_raw_concordance =
+                Population_raw_concordance,
+            Population_bgc_concordance =
+                Population_bgc_concordance,
+            # Direction changes after correction
+            Measured_direction_change =
+                Measured_direction_change,
+            Predicted_direction_change =
+                Predicted_direction_change,
+            # QC2 prediction accuracy
+            Spearman_group1 = q2$Spearman[1],
+            Spearman_group2 = q2$Spearman[2],
+            R2_group1 = q2$R2[1],
+            R2_group2 = q2$R2[2],
+            Prediction_pass_group1 =
+                q2$QC_pass[1],
+            Prediction_pass_group2 =
+                q2$QC_pass[2],
+            Prediction_pass_both =
+                all(q2$QC_pass %in% TRUE),
+            # QC3 background information
+            Raw_isotype_cor_group1 =
+                q3$Raw_Spearman[1],
+            Raw_isotype_cor_group2 =
+                q3$Raw_Spearman[2],
+            BGC_isotype_cor_group1 =
+                q3$BGC_Spearman[1],
+            BGC_isotype_cor_group2 =
+                q3$BGC_Spearman[2],
+            Staining_status_group1 =
+                q3$Staining_status[1],
+            Staining_status_group2 =
+                q3$Staining_status[2]
+        )
+        if (verbose && i %% 50L == 0L) {
+            message(
+                "Evaluated ",
+                i,
+                "/",
+                nrow(antibody_annotation),
+                " antibodies"
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 8. Combine antibody-level results
+    # --------------------------------------------------------
+    Group_difference_QC <- dplyr::bind_rows(
+        Results_list
+    )
+    stopifnot(
+        nrow(Group_difference_QC) ==
+            nrow(antibody_annotation),
+        !anyDuplicated(Group_difference_QC$Filename)
+    )
+    # Assign tissue directions for convenient downstream use.
+    Group_difference_QC <- Group_difference_QC %>%
+        dplyr::mutate(
+            Measured_direction = vapply(
+                Measured_raw_std,
+                get_direction,
+                character(1),
+                cutoff = min_effect_raw_sd
+            ),
+            Predicted_direction = vapply(
+                Predicted_raw_std,
+                get_direction,
+                character(1),
+                cutoff = min_effect_raw_sd
+            ),
+            Measured_adjusted_direction = vapply(
+                Measured_adjusted_difference,
+                get_direction,
+                character(1),
+                cutoff = min_effect_asinh
+            ),
+            Population_bgc_direction = vapply(
+                Population_bgc_std,
+                get_direction,
+                character(1),
+                cutoff = min_effect_bgc_sd
+            ),
+            Raw_direction_reversed =
+                Raw_concordance == "Direction reversed",
+            BGC_direction_reversed =
+                BGC_concordance == "Direction reversed",
+            Measured_reversed_after_adjustment =
+                Measured_direction_change ==
+                    "Direction reversed",
+            Predicted_reversed_after_correction =
+                Predicted_direction_change ==
+                    "Direction reversed",
+            Tissue_difference_supported =
+                Prediction_pass_both &
+                Population_bgc_concordance ==
+                    "Concordant"
+        )
+    # --------------------------------------------------------
+    # 9. Summarize concordance categories
+    # --------------------------------------------------------
+    Concordance_columns <- c(
+        "Raw_concordance",
+        "BGC_concordance",
+        "Population_raw_concordance",
+        "Population_bgc_concordance"
+    )
+    Concordance_long <- Group_difference_QC %>%
+        dplyr::select(
+            Filename,
+            Target,
+            dplyr::all_of(Concordance_columns)
+        ) %>%
+        tidyr::pivot_longer(
+            cols = dplyr::all_of(
+                Concordance_columns
+            ),
+            names_to = "Analysis",
+            values_to = "Concordance"
+        )
+    Concordance_summary <- Concordance_long %>%
+        dplyr::count(
+            Analysis,
+            Concordance,
+            name = "N_Antibodies"
+        ) %>%
+        dplyr::group_by(Analysis) %>%
+        dplyr::mutate(
+            Percentage = 100 *
+                N_Antibodies /
+                sum(N_Antibodies)
+        ) %>%
+        dplyr::ungroup()
+    Concordance_overview <- Concordance_long %>%
+        dplyr::group_by(Analysis) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            N_Assessable = sum(
+                !Concordance %in% c(
+                    "Insufficient cells",
+                    "Not assessable"
+                )
+            ),
+            N_Concordant = sum(
+                Concordance == "Concordant"
+            ),
+            N_Reversed = sum(
+                Concordance == "Direction reversed"
+            ),
+            N_Both_near_zero = sum(
+                Concordance == "Both near zero"
+            ),
+            N_Measured_only = sum(
+                Concordance ==
+                    "Measured difference only"
+            ),
+            N_Predicted_only = sum(
+                Concordance ==
+                    "Predicted difference only"
+            ),
+            N_Insufficient = sum(
+                Concordance ==
+                    "Insufficient cells"
+            ),
+            N_Not_assessable = sum(
+                Concordance ==
+                    "Not assessable"
+            ),
+            .groups = "drop"
+        ) %>%
+        dplyr::mutate(
+            Concordance_pct = dplyr::if_else(
+                N_Assessable > 0,
+                100 * N_Concordant /
+                    N_Assessable,
+                NA_real_
+            ),
+            Direction_agreement_pct = dplyr::if_else(
+                N_Concordant + N_Reversed > 0,
+                100 * N_Concordant /
+                    (N_Concordant + N_Reversed),
+                NA_real_
+            )
+        )
+    # --------------------------------------------------------
+    # 10. Summarize effect-size correlations
+    # --------------------------------------------------------
+    summarize_effects <- function(
+        measured,
+        predicted,
+        sufficient,
+        analysis,
+        comparable_scale = FALSE
+    ) {
+        keep <- sufficient %in% TRUE &
+            is.finite(measured) &
+            is.finite(predicted)
+        x <- measured[keep]
+        y <- predicted[keep]
+        tibble::tibble(
+            Analysis = analysis,
+            N_Assessed = length(x),
+            Pearson = safe_cor(
+                x, y, "pearson"
+            ),
+            Spearman = safe_cor(
+                x, y, "spearman"
+            ),
+            Median_absolute_error = if (
+                comparable_scale && length(x)
+            ) {
+                median(abs(y - x))
+            } else {
+                NA_real_
+            },
+            Median_bias = if (
+                comparable_scale && length(x)
+            ) {
+                median(y - x)
+            } else {
+                NA_real_
+            }
+        )
+    }
+    q <- Group_difference_QC
+    Effect_summary <- dplyr::bind_rows(
+        summarize_effects(
+            q$Measured_raw_std,
+            q$Predicted_raw_std,
+            q$Sufficient_raw_cells,
+            "Held-out raw prediction",
+            comparable_scale = TRUE
+        ),
+        summarize_effects(
+            q$Measured_rank_effect,
+            q$Predicted_rank_effect,
+            q$Sufficient_raw_cells,
+            "Held-out rank effect",
+            comparable_scale = TRUE
+        ),
+        summarize_effects(
+            q$Measured_adjusted_difference,
+            q$BGC_std,
+            q$Measured_adjusted_supported &
+                q$BGC_alignment_pass &
+                !q$BGC_concordance %in% c(
+                    "Insufficient cells",
+                    "Not assessable"
+                ),
+            "Held-out background corrected"
+        ),
+        summarize_effects(
+            q$Measured_raw_std,
+            q$Population_raw_std,
+            q$Sufficient_raw_cells,
+            "Population raw prediction",
+            comparable_scale = TRUE
+        ),
+        summarize_effects(
+            q$Full_input_adjusted_difference,
+            q$Population_bgc_std,
+            q$Full_input_supported &
+                q$BGC_alignment_pass,
+            "Population background corrected"
+        )
+    )
+    # --------------------------------------------------------
+    # 11. Summarize direction changes after correction
+    # --------------------------------------------------------
+    Correction_direction_summary <-
+        Group_difference_QC %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Measured_direction_change,
+            Predicted_direction_change
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Measured_direction_change,
+                Predicted_direction_change
+            ),
+            names_to = "Analysis",
+            values_to = "Direction_change"
+        ) %>%
+        dplyr::count(
+            Analysis,
+            Direction_change,
+            name = "N_Antibodies"
+        )
+    # --------------------------------------------------------
+    # 12. Define plot colours
+    # --------------------------------------------------------
+    CONCORDANCE_COLORS <- c(
+        "Concordant" =
+            "#69A9A4",
+        "Direction reversed" =
+            "#D87A91",
+        "Both near zero" =
+            "#D5D8DB",
+        "Measured difference only" =
+            "#8C96C6",
+        "Predicted difference only" =
+            "#D5A54E",
+        "Insufficient cells" =
+            "#BDBDBD",
+        "Not assessable" =
+            "#777777"
+    )
+    comparison_label <- paste0(
+        group2, " - ", group1
+    )
+    # --------------------------------------------------------
+    # 13. Internal concordance plotting function
+    # --------------------------------------------------------
+    plot_concordance <- function(
+        data,
+        x_col,
+        y_col,
+        status_col,
+        x_label,
+        y_label,
+        title,
+        x_cutoff,
+        y_cutoff,
+        comparable_scale = FALSE
+    ) {
+        plot_data <- data %>%
+            dplyr::filter(
+                !.data[[status_col]] %in% c(
+                    "Insufficient cells",
+                    "Not assessable"
+                ),
+                is.finite(.data[[x_col]]),
+                is.finite(.data[[y_col]])
+            )
+        plot_data$X <- plot_data[[x_col]]
+        plot_data$Y <- plot_data[[y_col]]
+        plot_data$Status <-
+            plot_data[[status_col]]
+        p <- ggplot2::ggplot(
+            plot_data,
+            ggplot2::aes(
+                x = X,
+                y = Y,
+                colour = Status
+            )
+        ) +
+            ggplot2::geom_vline(
+                xintercept = 0,
+                colour = "#777777",
+                linewidth = 0.4
+            ) +
+            ggplot2::geom_hline(
+                yintercept = 0,
+                colour = "#777777",
+                linewidth = 0.4
+            ) +
+            ggplot2::geom_vline(
+                xintercept = c(
+                    -x_cutoff,
+                    x_cutoff
+                ),
+                linetype = "dotted",
+                colour = "#BDBDBD"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = c(
+                    -y_cutoff,
+                    y_cutoff
+                ),
+                linetype = "dotted",
+                colour = "#BDBDBD"
+            ) +
+            ggplot2::geom_point(
+                size = 2.4,
+                alpha = 0.8
+            ) +
+            ggplot2::scale_colour_manual(
+                values = CONCORDANCE_COLORS
+            ) +
+            ggplot2::labs(
+                x = x_label,
+                y = y_label,
+                title = title,
+                subtitle = paste0(
+                    comparison_label,
+                    "; n = ",
+                    nrow(plot_data),
+                    " antibodies"
+                )
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "bottom"
+            )
+        # The identity line is appropriate only when
+        # measured and predicted effects use the same scale.
+        if (comparable_scale) {
+            p <- p +
+                ggplot2::geom_abline(
+                    slope = 1,
+                    intercept = 0,
+                    colour = "#999999",
+                    linetype = "dashed"
+                ) +
+                ggplot2::coord_equal()
+        }
+        p
+    }
+    # --------------------------------------------------------
+    # 14. Plot 1: raw tissue difference concordance
+    # --------------------------------------------------------
+    p_raw_concordance <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Measured_raw_std",
+        y_col = "Predicted_raw_std",
+        status_col = "Raw_concordance",
+        x_label =
+            "Measured difference / measured SD",
+        y_label =
+            "Predicted difference / measured SD",
+        title =
+            "Held-out tissue difference concordance",
+        x_cutoff = min_effect_raw_sd,
+        y_cutoff = min_effect_raw_sd,
+        comparable_scale = TRUE
+    )
+    # --------------------------------------------------------
+    # 15. Plot 2: background-adjusted tissue concordance
+    # --------------------------------------------------------
+    p_bgc_concordance <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Measured_adjusted_difference",
+        y_col = "BGC_std",
+        status_col = "BGC_concordance",
+        x_label =
+            "Measured isotype-adjusted difference (asinh)",
+        y_label =
+            "Corrected difference / corrected SD",
+        title =
+            "Held-out background-adjusted concordance",
+        x_cutoff = min_effect_asinh,
+        y_cutoff = min_effect_bgc_sd,
+        comparable_scale = FALSE
+    )
+    # --------------------------------------------------------
+    # 16. Plot 3: population-level raw concordance
+    # --------------------------------------------------------
+    p_population_raw <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Measured_raw_std",
+        y_col = "Population_raw_std",
+        status_col = "Population_raw_concordance",
+        x_label =
+            "Held-out measured difference / measured SD",
+        y_label =
+            "Population predicted difference / measured SD",
+        title =
+            "Population-level raw concordance",
+        x_cutoff = min_effect_raw_sd,
+        y_cutoff = min_effect_raw_sd,
+        comparable_scale = TRUE
+    )
+    # --------------------------------------------------------
+    # 17. Plot 4: population background-corrected concordance
+    # --------------------------------------------------------
+    p_population_bgc <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Full_input_adjusted_difference",
+        y_col = "Population_bgc_std",
+        status_col = "Population_bgc_concordance",
+        x_label =
+            "Measured adjusted difference (asinh)",
+        y_label =
+            "Population corrected difference / corrected SD",
+        title =
+            "Population-level corrected concordance",
+        x_cutoff = min_effect_asinh,
+        y_cutoff = min_effect_bgc_sd,
+        comparable_scale = FALSE
+    )
+    # --------------------------------------------------------
+    # 18. Plot 5: measured differences before and after
+    #     descriptive isotype adjustment
+    # --------------------------------------------------------
+    p_measured_adjustment <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Measured_ab_asinh_difference",
+        y_col = "Measured_adjusted_difference",
+        status_col = "Measured_direction_change",
+        x_label =
+            "Measured antibody difference (asinh)",
+        y_label =
+            "Isotype-adjusted difference (asinh)",
+        title =
+            "Measured tissue differences after adjustment",
+        x_cutoff = min_effect_asinh,
+        y_cutoff = min_effect_asinh,
+        comparable_scale = TRUE
+    )
+    # --------------------------------------------------------
+    # 19. Plot 6: predicted differences before and after
+    #     official background correction
+    # --------------------------------------------------------
+    p_predicted_adjustment <- plot_concordance(
+        data = Group_difference_QC,
+        x_col = "Population_raw_std",
+        y_col = "Population_bgc_std",
+        status_col = "Predicted_direction_change",
+        x_label =
+            "Uncorrected population difference / measured SD",
+        y_label =
+            "Corrected population difference / corrected SD",
+        title =
+            "Predicted differences after background correction",
+        x_cutoff = min_effect_raw_sd,
+        y_cutoff = min_effect_bgc_sd,
+        comparable_scale = FALSE
+    )
+    # --------------------------------------------------------
+    # 20. Plot 7: concordance outcome summary
+    # --------------------------------------------------------
+    ANALYSIS_LABELS <- c(
+        Raw_concordance =
+            "Held-out raw",
+        BGC_concordance =
+            "Held-out corrected",
+        Population_raw_concordance =
+            "Population raw",
+        Population_bgc_concordance =
+            "Population corrected"
+    )
+    Concordance_plot_data <- Concordance_summary %>%
+        dplyr::mutate(
+            Analysis = factor(
+                unname(
+                    ANALYSIS_LABELS[Analysis]
+                ),
+                levels = unname(
+                    ANALYSIS_LABELS
+                )
+            ),
+            Concordance = factor(
+                Concordance,
+                levels = rev(
+                    names(CONCORDANCE_COLORS)
+                )
+            )
+        )
+    p_concordance_summary <- ggplot2::ggplot(
+        Concordance_plot_data,
+        ggplot2::aes(
+            x = Analysis,
+            y = N_Antibodies,
+            fill = Concordance
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.7
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(
+                label = dplyr::if_else(
+                    N_Antibodies >= 5,
+                    as.character(N_Antibodies),
+                    ""
+                )
+            ),
+            position = ggplot2::position_stack(
+                vjust = 0.5
+            ),
+            size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(
+            values = CONCORDANCE_COLORS
+        ) +
+        ggplot2::scale_y_continuous(
+            expand = ggplot2::expansion(
+                mult = c(0, 0.05)
+            )
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of antibodies",
+            title = "Tissue difference concordance"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            axis.text.x = ggplot2::element_text(
+                angle = 25,
+                hjust = 1
+            ),
+            legend.position = "bottom"
+        )
+    # --------------------------------------------------------
+    # 21. Plot 8: rank-effect preservation
+    # --------------------------------------------------------
+    Rank_plot_data <- Group_difference_QC %>%
+        dplyr::filter(
+            Sufficient_raw_cells,
+            is.finite(Measured_rank_effect),
+            is.finite(Predicted_rank_effect)
+        )
+    p_rank_effect <- ggplot2::ggplot(
+        Rank_plot_data,
+        ggplot2::aes(
+            x = Measured_rank_effect,
+            y = Predicted_rank_effect,
+            colour = Prediction_pass_both
+        )
+    ) +
+        ggplot2::geom_abline(
+            slope = 1,
+            intercept = 0,
+            colour = "#999999",
+            linetype = "dashed"
+        ) +
+        ggplot2::geom_vline(
+            xintercept = 0,
+            linetype = "dotted"
+        ) +
+        ggplot2::geom_hline(
+            yintercept = 0,
+            linetype = "dotted"
+        ) +
+        ggplot2::geom_point(
+            size = 2.4,
+            alpha = 0.8
+        ) +
+        ggplot2::scale_colour_manual(
+            values = c(
+                "TRUE" = "#69A9A4",
+                "FALSE" = "#D5D8DB"
+            ),
+            labels = c(
+                "TRUE" = "QC2 passed both",
+                "FALSE" = "Other"
+            )
+        ) +
+        ggplot2::coord_equal(
+            xlim = c(-1, 1),
+            ylim = c(-1, 1)
+        ) +
+        ggplot2::labs(
+            x = "Measured rank effect",
+            y = "Predicted rank effect",
+            title = "Preservation of tissue rank effects"
+        ) +
+        theme_cell()
+    # --------------------------------------------------------
+    # 22. Print final summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n========================================\n")
+        cat("QC4. Tissue difference concordance\n")
+        cat("========================================\n\n")
+        cat(
+            "Comparison:",
+            comparison_label,
+            "\n"
+        )
+        cat(
+            "Exploratory antibodies:",
+            nrow(Group_difference_QC),
+            "\n\n"
+        )
+        cat("Concordance overview:\n")
+        print(
+            as.data.frame(
+                Concordance_overview
+            ),
+            row.names = FALSE
+        )
+        cat("\nEffect-size correlations:\n")
+        print(
+            as.data.frame(Effect_summary),
+            row.names = FALSE
+        )
+        cat("\nDirection changes after correction:\n")
+        print(
+            Correction_direction_summary,
+            n = Inf
+        )
+        cat(
+            "\nQC2-supported antibodies with concordant ",
+            "population corrected differences: ",
+            sum(
+                Group_difference_QC$
+                    Tissue_difference_supported,
+                na.rm = TRUE
+            ),
+            "\n",
+            sep = ""
+        )
+        cat("\n========================================\n")
+    }
+    # --------------------------------------------------------
+    # 23. Return QC4 outputs
+    # --------------------------------------------------------
+    return(list(
+        Group_difference_QC =
+            Group_difference_QC,
+        Concordance_summary =
+            Concordance_summary,
+        Concordance_overview =
+            Concordance_overview,
+        Effect_summary =
+            Effect_summary,
+        Correction_direction_summary =
+            Correction_direction_summary,
+        Raw_concordant =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    Raw_concordance ==
+                        "Concordant"
+                ),
+        Raw_reversed =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    Raw_direction_reversed
+                ),
+        BGC_concordant =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    BGC_concordance ==
+                        "Concordant"
+                ),
+        BGC_reversed =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    BGC_direction_reversed
+                ),
+        Measured_reversed_after_adjustment =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    Measured_reversed_after_adjustment
+                ),
+        Predicted_reversed_after_correction =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    Predicted_reversed_after_correction
+                ),
+        Supported_tissue_differences =
+            Group_difference_QC %>%
+                dplyr::filter(
+                    Tissue_difference_supported
+                ),
+        plots = list(
+            Raw_concordance =
+                p_raw_concordance,
+            BGC_concordance =
+                p_bgc_concordance,
+            Population_raw =
+                p_population_raw,
+            Population_bgc =
+                p_population_bgc,
+            Measured_adjustment =
+                p_measured_adjustment,
+            Predicted_adjustment =
+                p_predicted_adjustment,
+            Concordance_summary =
+                p_concordance_summary,
+            Rank_effect =
+                p_rank_effect
+        ),
+        Settings = list(
+            group1 = group1,
+            group2 = group2,
+            exploratory_channel =
+                exploratory_channel,
+            cofactor = cofactor,
+            min_test_cells =
+                min_test_cells,
+            min_isotype_cells =
+                min_isotype_cells,
+            min_effect_raw_sd =
+                min_effect_raw_sd,
+            min_effect_asinh =
+                min_effect_asinh,
+            min_effect_bgc_sd =
+                min_effect_bgc_sd,
+            BGC_eventkey_checked =
+                bgc_eventkey_checked,
+            colours = colours
+        )
+    ))
+}
+
+
+# ============================================================
+# Plot preliminary tissue-associated protein signatures
+# ============================================================
+
+#' Plot preliminary tissue-associated protein signatures
+#'
+#' @description Requires dplyr and ggplot2; uses theme_cell(). Ranks finite standardized
+#'   population-corrected differences among supported candidates. Positive effects are labeled
+#'   group2-enriched; nonpositive effects are labeled group1-enriched. Displays signed effects
+#'   ordered from negative to positive, with italic target labels and inherited group colors. No
+#'   files are written and the QC result is unchanged.
+#' @param Group_difference_QC List returned by qc_group_difference(), including
+#'   Supported_tissue_differences and Settings$group1, group2 and colours.
+#' @param top_n Positive integer scalar; default 15. Maximum targets retained per enriched group
+#'   by absolute Population_bgc_std; ties do not increase the count.
+#' @return A ggplot object showing up to top_n candidate targets per enriched group. If no
+#'   finite supported candidates are available, prints a message and returns NULL.
+#' @examples
+#' \dontrun{
+#' p <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)
+#' if (!is.null(p)) print(p)
+#' }
+plot_tissue_signature_candidates <- function(Group_difference_QC, top_n = 15L) {
+    stopifnot(is.numeric(top_n), length(top_n) == 1L, is.finite(top_n),
+              top_n >= 1, top_n == floor(top_n))
+    # Local dependencies support loading the entire pipeline with one source().
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    q <- Group_difference_QC$Supported_tissue_differences
+    group1 <- Group_difference_QC$Settings$group1
+    group2 <- Group_difference_QC$Settings$group2
+    colours <- Group_difference_QC$Settings$colours
+    plot_data <- q %>%
+        dplyr::filter(is.finite(Population_bgc_std)) %>%
+        dplyr::mutate(Enriched_group = dplyr::if_else(Population_bgc_std > 0, group2, group1)) %>%
+        dplyr::group_by(Enriched_group) %>%
+        dplyr::slice_max(order_by = abs(Population_bgc_std), n = top_n, with_ties = FALSE) %>%
+        dplyr::ungroup() %>% dplyr::arrange(Population_bgc_std) %>%
+        dplyr::mutate(Target = factor(Target, levels = unique(Target)))
+    if (!nrow(plot_data)) {
+        message("No antibodies satisfy the current criteria.")
+        return(NULL)
+    }
+    ggplot2::ggplot(plot_data, ggplot2::aes(x = Population_bgc_std, y = Target, fill = Enriched_group)) +
+        ggplot2::geom_vline(xintercept = 0, colour = "#777777", linewidth = 0.5) +
+        ggplot2::geom_col(width = 0.75) + ggplot2::scale_fill_manual(values = colours) +
+        ggplot2::labs(x = paste0("Standardized corrected difference (", group2, " - ", group1, ")"),
+            y = NULL, title = "Candidate tissue-associated proteins",
+            subtitle = "QC2-supported and measured-direction concordant") +
+        theme_cell() + ggplot2::theme(axis.text.y = ggplot2::element_text(face = "italic"), legend.position = "top")
 }
