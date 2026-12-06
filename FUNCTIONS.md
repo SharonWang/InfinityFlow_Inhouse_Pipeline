@@ -33,6 +33,7 @@ source("InfinityFlow_Inhouse_Pipeline.R")
   - [plot_background_targets()](#plot-background-targets) — Plot individual antibody background correction.
   - [qc_group_difference()](#qc-group-difference) — Post-InfinityFlow QC4: tissue-difference concordance.
   - [plot_tissue_signature_candidates()](#plot-tissue-signature-candidates) — Plot preliminary tissue-associated protein signatures.
+  - [qc_backbone_robustness()](#qc-backbone-robustness) — Post-InfinityFlow QC5: full/screened backbone robustness.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -705,6 +706,64 @@ p <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)
 if (!is.null(p)) print(p)
 ```
 
+## qc-backbone-robustness
+
+- **Function:** `qc_backbone_robustness()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble and ggplot2. Matches full/screened predictions by event identity rather than row number and compares only common cells held out from both models. Original input event sets must match; different training splits are reported with a warning, since differences then include split effects. Reconstructs each run correction from its own raw antibody/isotype predictions and stops on mismatched or unestimable corrections. Raw accuracy uses paired common own-well cells; corrected stability uses all common predicted cells with joint finite expression. Tissue effects use group2-minus-group1 median differences divided by sample SD of concatenated group values, not a within-group pooled SD. All summaries include all common groups where applicable; group-specific classification uses the two selected contrast groups. Feature sets are descriptive robustness screens, not significance tests or proof that changed backbone channels caused an effect. Does not fit/rerun InfinityFlow, choose screened channels, or modify/write inputs.
+- **Validation:** common predicted cells must exist and be marked Testing in both input metadata tables. Event-column settings must agree. Staining support requires both contrast groups; missing support remains unassessable and duplicate antibody/group rows are rejected. At least one antibody is required.
+- **Inputs:**
+  - `Cell_recovery_QC`: Full-backbone run result from qc_cell_recovery(), with Input_metadata, Predicted_metadata and group/event/color Settings.
+  - `Cell_recovery_QC_screened`: Recovery-QC result for an independently fitted screened-backbone run. It must describe the same original input event set; prediction subsets and row order may differ. Common predicted cells must be held out in both runs.
+  - `Pred_raw`: Full-run uncorrected prediction matrix in its recovery prediction order. Must contain unchanged event identifiers, the measured exploratory column and all annotated filename prediction columns.
+  - `Pred_bgc`: Full-run corrected matrix in the same row order, containing every antibody filename column. If event identifiers are present, their order is checked; correction values are also validated against a freshly fitted full-run antibody/isotype regression.
+  - `Pred_raw_screened`: Screened-run uncorrected prediction matrix in its own recovery prediction order, with event identifiers, measured exploratory column and all annotation filename columns.
+  - `Pred_bgc_screened`: Screened-run corrected matrix matching Pred_raw_screened rows and antibody columns. Its optional event identities and correction formula are validated independently on that run.
+  - `Infinity_annotation`: Common data.frame with unique filenames as row names, unique nonmissing Infinity_target IDs and Infinity_isotype references among retained targets. Antibody and matched-control definitions must agree across runs.
+  - `Background_correction_QC`: Full-model qc_background_correction() result. Background_QC supplies per-group measured staining evidence for the conservative feature flags.
+  - `Group_difference_QC`: Full-model qc_group_difference() result using exactly group1 and group2. Supplies full-input measured isotype-adjusted reference differences and support flags for every antibody.
+  - `exploratory_channel`: Character scalar; default "PE-A". Measured exploratory column retained in both raw prediction matrices. Values on common cells must agree within validation_tolerance.
+  - `group1`: Character scalar; default "SI". First contrast group, present in both prediction metadata objects and colors.
+  - `group2`: Character scalar; default "Colon". Second contrast group, distinct from group1. Tissue differences are group2 minus group1.
+  - `min_test_cells`: Integer scalar at least 3; default 20. Minimum paired finite own-well held-out cells per group for raw prediction support.
+  - `min_common_cells`: Integer scalar at least 3; default 100. Minimum jointly finite common predicted cells for within-group corrected-expression stability and per-group tissue-effect support.
+  - `spearman_cutoff`: Finite numeric scalar from -1 to 1; default 0.3. Minimum own-well Spearman correlation for model prediction pass; equality passes.
+  - `r2_cutoff`: Numeric scalar; default 0. Predictive R2 must exceed this value for model prediction pass. R2 is 1 - SSE/SST and may be negative.
+  - `bgc_stability_cutoff`: Finite numeric scalar from -1 to 1; default 0.5. Minimum full-versus-screened corrected-expression Spearman correlation on common cells for BGC_stable.
+  - `residual_cor_cutoff`: Finite numeric scalar from 0 to 1; default 0.3. Absolute corrected-expression/isotype correlation at or above this threshold is residual association; conservative features require finite values strictly below it in both models/groups.
+  - `min_effect_bgc_sd`: Nonnegative numeric scalar; default 0.1. Near-zero cutoff for each model corrected median contrast standardized by its own combined-group sample SD.
+  - `min_effect_asinh`: Nonnegative numeric scalar; default 0.1. Near-zero cutoff for the measured full-input isotype-adjusted arcsinh contrast.
+  - `validation_tolerance`: Positive numeric scalar; default 1e-6. Tolerance for common-cell measured-expression agreement and for correction reconstruction: absolute error <= tolerance * max(1, abs(expected)). Nonconstant finite isotype predictions and a valid correction fit are required for every antibody in each model.
+  - `colours`: NULL (default) inherits full-run recovery colors; otherwise a named vector containing both contrast groups. Model colors are separately fixed as Full and Screened.
+  - `verbose`: Logical scalar; default TRUE. Print overlap, prediction/stability, tissue-effect, robustness and feature-set summaries.
+- **Outputs:**
+  - `Cell_overlap_summary`: One-row input/training/predicted counts, common counts/percentages, identical-training-split and identical-prediction-set flags.
+  - `Group_overlap_summary`: Full, screened and common predicted counts and overlap percentages for each contrast group.
+  - `Common_metadata`: Full-run predicted metadata restricted to common event IDs, with Full_prediction_row and Screened_prediction_row mapping each model matrix. Group and original merged-well assignments must agree.
+  - `Correction_validation`: Per-model/antibody maximum reconstruction error and Validation_pass. Any failed or unestimable correction stops execution.
+  - `Prediction_comparison`: Per-target/model pooled (All) and contrast-group own-well metrics: paired finite N_Test, Pearson, Spearman, predictive R2, RMSE and QC_pass. Both models use the same jointly finite measured/raw prediction pairs.
+  - `Prediction_comparison_wide`: Full/Screened model metrics side by side, with Spearman and R2 changes (Screened minus Full).
+  - `Prediction_summary`: Model/type/group support counts, accuracy medians and pass percentages.
+  - `Stability_QC`: Per-antibody pooled/group common-cell support, raw/corrected/control model correlations, raw/corrected isotype associations and stability/residual flags, using cells finite across all six expression vectors.
+  - `Stability_summary`: By-group correlation medians and assessable/stable/residual target counts.
+  - `Tissue_effect_QC`: Per-antibody group2-minus-group1 corrected deltas, model-specific standardized and rank effects, measured reference, cell support, direction status and measured-concordance flags.
+  - `Tissue_effect_summary`: Antibody counts by full-versus-screened tissue Direction_status.
+  - `Effect_correlations`: Across-antibody Spearman correlations for corrected/rank model effects and measured-versus-model corrected effects; undefined or low-target-support correlations are NA.
+  - `Isotype_robustness`: Control-class associated-antibody counts, median minimum stability and robust/conservative/tissue-candidate counts.
+  - `Target_QC`: Integrated tissue, raw-prediction, stability and staining support with Robustness_class, Conservative_feature and Robust_tissue_candidate.
+  - `Robustness_summary`: Counts by robustness class: Robust across models, Screened model supported, Full model dependent, Corrected expression unstable, Insufficient validation or Limited prediction support.
+  - `Feature_sets`: Named character vectors All, Full_supported, Screened_supported, Robust, Conservative and Robust_tissue_candidates. Conservative additionally requires low residual association in both models/groups and assessable above-control staining in at least one group; robust tissue candidates also require matching non-negligible measured/model tissue directions.
+  - `Feature_set_summary`: Number of antibody targets in each feature set.
+  - `plots`: Named ggplot list: Prediction_accuracy, Background, Cell_stability, Tissue_effect, Measured_concordance, Isotype_robustness and Robustness_summary. Supported-data plots are NULL when no eligible rows remain.
+  - `Settings`: Contrast groups, support/prediction/stability/residual/effect thresholds, group colors and fixed Full/Screened model colors.
+
+```r
+Backbone_robustness_QC <- qc_backbone_robustness(Cell_recovery_QC, Cell_recovery_QC_screened, Pred_raw, Pred_bgc, Pred_raw_screened, Pred_bgc_screened, Selection_QC$Infinity_annotation, Background_correction_QC, Group_difference_QC, group1 = "SI", group2 = "Colon")
+Backbone_robustness_QC$Cell_overlap_summary
+Backbone_robustness_QC$Target_QC
+Backbone_robustness_QC$Feature_sets$Conservative
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -735,6 +794,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - Post-InfinityFlow palettes: `prediction_status` and `prediction_accents`; group colors are generated/inherited and returned in Settings.
 - Post-InfinityFlow background colors: `background_before_after` and `background_accents`.
 - Tissue-difference palettes: `tissue_concordance` and `tissue_rank_support`.
+- Backbone comparison palettes: `backbone_models`, `backbone_direction`, `backbone_robustness`, `backbone_screened_support`.
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.

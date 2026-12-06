@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all twenty-one functions and cell_qc_palettes.
+# Source this file once to load all twenty-two functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -149,6 +149,33 @@ cell_qc_palettes$tissue_concordance <- c(
     "Not assessable" = "#777777"
 )
 cell_qc_palettes$tissue_rank_support <- c("TRUE" = "#69A9A4", "FALSE" = "#D5D8DB")
+
+# Full/screened backbone model-comparison palettes.
+cell_qc_palettes$backbone_models <- c(
+    "Full" = "#8C96C6",
+    "Screened" = "#69A9A4"
+)
+
+cell_qc_palettes$backbone_direction <- c(
+    "Concordant" = "#69A9A4",
+    "Direction reversed" = "#D87A91",
+    "Both near zero" = "#D5D8DB",
+    "Full difference only" = "#8C96C6",
+    "Screened difference only" = "#D5A54E",
+    "Insufficient common cells" = "#BDBDBD",
+    "Not assessable" = "#777777"
+)
+
+cell_qc_palettes$backbone_robustness <- c(
+    "Robust across models" = "#69A9A4",
+    "Screened model supported" = "#8C96C6",
+    "Full model dependent" = "#D87A91",
+    "Corrected expression unstable" = "#D5A54E",
+    "Insufficient validation" = "#D5D8DB",
+    "Limited prediction support" = "#999999"
+)
+
+cell_qc_palettes$backbone_screened_support <- c("TRUE" = "#69A9A4", "FALSE" = "#D87A91")
 
 # ============================================================
 # theme_cell
@@ -18960,4 +18987,1971 @@ plot_tissue_signature_candidates <- function(Group_difference_QC, top_n = 15L) {
             y = NULL, title = "Candidate tissue-associated proteins",
             subtitle = "QC2-supported and measured-direction concordant") +
         theme_cell() + ggplot2::theme(axis.text.y = ggplot2::element_text(face = "italic"), legend.position = "top")
+}
+
+# ============================================================
+# Post-InfinityFlow QC5: backbone robustness
+# ============================================================
+
+#' Post-InfinityFlow QC5: backbone robustness
+#'
+#' @description Requires dplyr, tidyr, tibble and ggplot2. Matches full/screened predictions by
+#'   event identity rather than row number and compares only common cells held out from both
+#'   models. Original input event sets must match; different training splits are reported with a
+#'   warning, since differences then include split effects. Reconstructs each run correction
+#'   from its own raw antibody/isotype predictions and stops on mismatched or unestimable
+#'   corrections. Raw accuracy uses paired common own-well cells; corrected stability uses all
+#'   common predicted cells with joint finite expression. Tissue effects use group2-minus-group1
+#'   median differences divided by sample SD of concatenated group values, not a within-group
+#'   pooled SD. All summaries include all common groups where applicable; group-specific
+#'   classification uses the two selected contrast groups. Feature sets are descriptive
+#'   robustness screens, not significance tests or proof that changed backbone channels caused
+#'   an effect. Does not fit/rerun InfinityFlow, choose screened channels, or modify/write
+#'   inputs.
+#' @details Common predictions must be present and marked Testing in both input
+#'   metadata tables. Screened event-column settings must agree with the full run.
+#'   Staining evidence must include both contrast groups; missing groups are
+#'   unassessable and duplicate antibody/group support rows are rejected. At least
+#'   one antibody target is required. Empty supported plot inputs return NULL.
+#' @param Cell_recovery_QC Full-backbone run result from qc_cell_recovery(), with
+#'   Input_metadata, Predicted_metadata and group/event/color Settings.
+#' @param Cell_recovery_QC_screened Recovery-QC result for an independently fitted
+#'   screened-backbone run. It must describe the same original input event set; prediction
+#'   subsets and row order may differ. Common predicted cells must be held out in both runs.
+#' @param Pred_raw Full-run uncorrected prediction matrix in its recovery prediction order. Must
+#'   contain unchanged event identifiers, the measured exploratory column and all annotated
+#'   filename prediction columns.
+#' @param Pred_bgc Full-run corrected matrix in the same row order, containing every antibody
+#'   filename column. If event identifiers are present, their order is checked; correction
+#'   values are also validated against a freshly fitted full-run antibody/isotype regression.
+#' @param Pred_raw_screened Screened-run uncorrected prediction matrix in its own recovery
+#'   prediction order, with event identifiers, measured exploratory column and all annotation
+#'   filename columns.
+#' @param Pred_bgc_screened Screened-run corrected matrix matching Pred_raw_screened rows and
+#'   antibody columns. Its optional event identities and correction formula are validated
+#'   independently on that run.
+#' @param Infinity_annotation Common data.frame with unique filenames as row names, unique
+#'   nonmissing Infinity_target IDs and Infinity_isotype references among retained targets.
+#'   Antibody and matched-control definitions must agree across runs.
+#' @param Background_correction_QC Full-model qc_background_correction() result. Background_QC
+#'   supplies per-group measured staining evidence for the conservative feature flags.
+#' @param Group_difference_QC Full-model qc_group_difference() result using exactly group1 and
+#'   group2. Supplies full-input measured isotype-adjusted reference differences and support
+#'   flags for every antibody.
+#' @param exploratory_channel Character scalar; default "PE-A". Measured exploratory column
+#'   retained in both raw prediction matrices. Values on common cells must agree within
+#'   validation_tolerance.
+#' @param group1 Character scalar; default "SI". First contrast group, present in both
+#'   prediction metadata objects and colors.
+#' @param group2 Character scalar; default "Colon". Second contrast group, distinct from group1.
+#'   Tissue differences are group2 minus group1.
+#' @param min_test_cells Integer scalar at least 3; default 20. Minimum paired finite own-well
+#'   held-out cells per group for raw prediction support.
+#' @param min_common_cells Integer scalar at least 3; default 100. Minimum jointly finite common
+#'   predicted cells for within-group corrected-expression stability and per-group tissue-effect
+#'   support.
+#' @param spearman_cutoff Finite numeric scalar from -1 to 1; default 0.3. Minimum own-well Spearman correlation for
+#'   model prediction pass; equality passes.
+#' @param r2_cutoff Numeric scalar; default 0. Predictive R2 must exceed this value for model
+#'   prediction pass. R2 is 1 - SSE/SST and may be negative.
+#' @param bgc_stability_cutoff Finite numeric scalar from -1 to 1; default 0.5. Minimum full-versus-screened
+#'   corrected-expression Spearman correlation on common cells for BGC_stable.
+#' @param residual_cor_cutoff Finite numeric scalar from 0 to 1; default 0.3. Absolute corrected-expression/isotype
+#'   correlation at or above this threshold is residual association; conservative features
+#'   require finite values strictly below it in both models/groups.
+#' @param min_effect_bgc_sd Nonnegative numeric scalar; default 0.1. Near-zero cutoff for each
+#'   model corrected median contrast standardized by its own combined-group sample SD.
+#' @param min_effect_asinh Nonnegative numeric scalar; default 0.1. Near-zero cutoff for the
+#'   measured full-input isotype-adjusted arcsinh contrast.
+#' @param validation_tolerance Positive numeric scalar; default 1e-6. Tolerance for common-cell
+#'   measured-expression agreement and for correction reconstruction: absolute error <=
+#'   tolerance * max(1, abs(expected)). Nonconstant finite isotype predictions and a valid
+#'   correction fit are required for every antibody in each model.
+#' @param colours NULL (default) inherits full-run recovery colors; otherwise a named vector
+#'   containing both contrast groups. Model colors are separately fixed as Full and Screened.
+#' @param verbose Logical scalar; default TRUE. Print overlap, prediction/stability,
+#'   tissue-effect, robustness and feature-set summaries.
+#' @return A named list containing:
+#' \describe{
+#' \item{Cell_overlap_summary}{One-row input/training/predicted counts, common
+#'   counts/percentages, identical-training-split and identical-prediction-set flags.}
+#' \item{Group_overlap_summary}{Full, screened and common predicted counts and overlap
+#'   percentages for each contrast group.}
+#' \item{Common_metadata}{Full-run predicted metadata restricted to common event IDs, with
+#'   Full_prediction_row and Screened_prediction_row mapping each model matrix. Group and
+#'   original merged-well assignments must agree.}
+#' \item{Correction_validation}{Per-model/antibody maximum reconstruction error and
+#'   Validation_pass. Any failed or unestimable correction stops execution.}
+#' \item{Prediction_comparison}{Per-target/model pooled (All) and contrast-group own-well
+#'   metrics: paired finite N_Test, Pearson, Spearman, predictive R2, RMSE and QC_pass. Both
+#'   models use the same jointly finite measured/raw prediction pairs.}
+#' \item{Prediction_comparison_wide}{Full/Screened model metrics side by side, with Spearman and
+#'   R2 changes (Screened minus Full).}
+#' \item{Prediction_summary}{Model/type/group support counts, accuracy medians and pass
+#'   percentages.}
+#' \item{Stability_QC}{Per-antibody pooled/group common-cell support, raw/corrected/control
+#'   model correlations, raw/corrected isotype associations and stability/residual flags, using
+#'   cells finite across all six expression vectors.}
+#' \item{Stability_summary}{By-group correlation medians and assessable/stable/residual target
+#'   counts.}
+#' \item{Tissue_effect_QC}{Per-antibody group2-minus-group1 corrected deltas, model-specific
+#'   standardized and rank effects, measured reference, cell support, direction status and
+#'   measured-concordance flags.}
+#' \item{Tissue_effect_summary}{Antibody counts by full-versus-screened tissue
+#'   Direction_status.}
+#' \item{Effect_correlations}{Across-antibody Spearman correlations for corrected/rank model
+#'   effects and measured-versus-model corrected effects; undefined or low-target-support
+#'   correlations are NA.}
+#' \item{Isotype_robustness}{Control-class associated-antibody counts, median minimum stability
+#'   and robust/conservative/tissue-candidate counts.}
+#' \item{Target_QC}{Integrated tissue, raw-prediction, stability and staining support with
+#'   Robustness_class, Conservative_feature and Robust_tissue_candidate.}
+#' \item{Robustness_summary}{Counts by robustness class: Robust across models, Screened model
+#'   supported, Full model dependent, Corrected expression unstable, Insufficient validation or
+#'   Limited prediction support.}
+#' \item{Feature_sets}{Named character vectors All, Full_supported, Screened_supported, Robust,
+#'   Conservative and Robust_tissue_candidates. Conservative additionally requires low residual
+#'   association in both models/groups and assessable above-control staining in at least one
+#'   group; robust tissue candidates also require matching non-negligible measured/model tissue
+#'   directions.}
+#' \item{Feature_set_summary}{Number of antibody targets in each feature set.}
+#' \item{plots}{Named ggplot list: Prediction_accuracy, Background, Cell_stability,
+#'   Tissue_effect, Measured_concordance, Isotype_robustness and Robustness_summary.
+#'   Plots requiring supported data are NULL when no eligible rows remain.}
+#' \item{Settings}{Contrast groups, support/prediction/stability/residual/effect thresholds,
+#'   group colors and fixed Full/Screened model colors.}
+#' }
+#' @examples
+#' \dontrun{
+#' Backbone_robustness_QC <- qc_backbone_robustness(Cell_recovery_QC, Cell_recovery_QC_screened, Pred_raw, Pred_bgc, Pred_raw_screened, Pred_bgc_screened, Selection_QC$Infinity_annotation, Background_correction_QC, Group_difference_QC, group1 = "SI", group2 = "Colon")
+#' Backbone_robustness_QC$Cell_overlap_summary
+#' Backbone_robustness_QC$Target_QC
+#' Backbone_robustness_QC$Feature_sets$Conservative
+#' }
+qc_backbone_robustness <- function(
+    Cell_recovery_QC,
+    Cell_recovery_QC_screened,
+    Pred_raw,
+    Pred_bgc,
+    Pred_raw_screened,
+    Pred_bgc_screened,
+    Infinity_annotation,
+    Background_correction_QC,
+    Group_difference_QC,
+    exploratory_channel = "PE-A",
+    group1 = "SI",
+    group2 = "Colon",
+    min_test_cells = 20L,
+    min_common_cells = 100L,
+    spearman_cutoff = 0.3,
+    r2_cutoff = 0,
+    bgc_stability_cutoff = 0.5,
+    residual_cor_cutoff = 0.3,
+    min_effect_bgc_sd = 0.1,
+    min_effect_asinh = 0.1,
+    validation_tolerance = 1e-6,
+    colours = NULL,
+    verbose = TRUE
+) {
+    # Resolve dependencies locally for the single-file source workflow.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # Reject invalid scalar settings before comparing model populations.
+    finite_scalar <- function(x) is.numeric(x) && length(x) == 1L && is.finite(x)
+    valid_count <- function(x) finite_scalar(x) && x >= 3 && x == floor(x)
+    stopifnot(valid_count(min_test_cells), valid_count(min_common_cells))
+    for (value in list(spearman_cutoff, r2_cutoff, bgc_stability_cutoff,
+                       residual_cor_cutoff, min_effect_bgc_sd, min_effect_asinh,
+                       validation_tolerance)) stopifnot(finite_scalar(value))
+    stopifnot(spearman_cutoff >= -1, spearman_cutoff <= 1,
+              bgc_stability_cutoff >= -1, bgc_stability_cutoff <= 1,
+              residual_cor_cutoff >= 0, residual_cor_cutoff <= 1,
+              min_effect_bgc_sd >= 0, min_effect_asinh >= 0,
+              validation_tolerance > 0,
+              is.character(group1), length(group1) == 1L, !is.na(group1), nzchar(group1),
+              is.character(group2), length(group2) == 1L, !is.na(group2), nzchar(group2))
+    # --------------------------------------------------------
+    # 1. Retrieve cell metadata
+    # --------------------------------------------------------
+    meta_full <-
+        Cell_recovery_QC$Predicted_metadata
+    meta_screened <-
+        Cell_recovery_QC_screened$Predicted_metadata
+    input_full <-
+        Cell_recovery_QC$Input_metadata
+    input_screened <-
+        Cell_recovery_QC_screened$Input_metadata
+    event_col <-
+        Cell_recovery_QC$Settings$event_col
+    stopifnot(identical(Cell_recovery_QC_screened$Settings$event_col, event_col),
+              all(c(event_col, "Training", "Testing") %in% colnames(input_full)),
+              all(c(event_col, "Training", "Testing") %in% colnames(input_screened)))
+    GROUP_ORDER <- c(group1, group2)
+    MODEL_ORDER <- c("Full", "Screened")
+    MODEL_COLORS <- c(
+        Full = "#8C96C6",
+        Screened = "#69A9A4"
+    )
+    if (is.null(colours)) {
+        colours <- Cell_recovery_QC$Settings$colours
+    }
+    stopifnot(
+        group1 != group2,
+        all(GROUP_ORDER %in% meta_full$Group),
+        all(GROUP_ORDER %in% meta_screened$Group),
+        all(GROUP_ORDER %in% names(colours)),
+        min_test_cells >= 3L,
+        min_common_cells >= 3L
+    )
+    # --------------------------------------------------------
+    # 2. Prepare antibody annotation
+    # --------------------------------------------------------
+    annotation <- tibble::tibble(
+        Filename = rownames(Infinity_annotation),
+        Target = as.character(
+            Infinity_annotation$Infinity_target
+        ),
+        Isotype = as.character(
+            Infinity_annotation$Infinity_isotype
+        )
+    ) %>%
+        dplyr::mutate(
+            Type = dplyr::if_else(
+                Target == Isotype,
+                "Isotype",
+                "Antibody"
+            ),
+            Isotype_filename = Filename[
+                match(Isotype, Target)
+            ]
+        )
+    stopifnot(
+        !anyNA(annotation),
+        !anyDuplicated(annotation$Filename),
+        !anyDuplicated(annotation$Target),
+        all(annotation$Isotype %in% annotation$Target)
+    )
+    antibodies <- annotation %>%
+        dplyr::filter(Type == "Antibody")
+    if (!nrow(antibodies)) stop("Infinity_annotation must contain at least one antibody target.")
+    # --------------------------------------------------------
+    # 3. Validate matrix dimensions and cell identity
+    # --------------------------------------------------------
+    stopifnot(
+        all(
+            annotation$Filename %in% colnames(Pred_raw)
+        ),
+        all(
+            annotation$Filename %in% colnames(Pred_raw_screened)
+        ),
+        all(
+            antibodies$Filename %in% colnames(Pred_bgc)
+        ),
+        all(
+            antibodies$Filename %in% colnames(Pred_bgc_screened)
+        ),
+        all(
+            c(event_col, exploratory_channel) %in%
+                colnames(Pred_raw)
+        ),
+        all(
+            c(event_col, exploratory_channel) %in%
+                colnames(Pred_raw_screened)
+        ),
+        nrow(Pred_raw) == nrow(meta_full),
+        nrow(Pred_raw_screened) == nrow(meta_screened),
+        nrow(Pred_bgc) == nrow(meta_full),
+        nrow(Pred_bgc_screened) == nrow(meta_screened),
+        !anyDuplicated(meta_full[[event_col]]),
+        !anyDuplicated(meta_screened[[event_col]]),
+        identical(
+            as.numeric(Pred_raw[, event_col]),
+            as.numeric(meta_full[[event_col]])
+        ),
+        identical(
+            as.numeric(Pred_raw_screened[, event_col]),
+            as.numeric(meta_screened[[event_col]])
+        ),
+        all(meta_full$Testing),
+        all(meta_screened$Testing),
+        !any(meta_full$Training),
+        !any(meta_screened$Training)
+    )
+    # --------------------------------------------------------
+    # 4. Compare training and prediction populations
+    # --------------------------------------------------------
+    stopifnot(
+        !anyDuplicated(input_full[[event_col]]),
+        !anyDuplicated(input_screened[[event_col]]),
+        setequal(
+            input_full[[event_col]],
+            input_screened[[event_col]]
+        )
+    )
+    input_match <- match(
+        input_full[[event_col]],
+        input_screened[[event_col]]
+    )
+    same_training_split <- all(
+        input_full$Training ==
+        input_screened$Training[input_match]
+    )
+    train_full_ids <- input_full[[event_col]][
+        input_full$Training
+    ]
+    train_screened_ids <- input_screened[[event_col]][
+        input_screened$Training
+    ]
+    common_ids <- intersect(
+        meta_full[[event_col]],
+        meta_screened[[event_col]]
+    )
+    stopifnot(
+        length(common_ids) > 0L,
+        !any(common_ids %in% train_full_ids),
+        !any(common_ids %in% train_screened_ids)
+    )
+    stopifnot(
+        all(common_ids %in% input_full[[event_col]]),
+        all(common_ids %in% input_screened[[event_col]]),
+        all(input_full$Testing[match(common_ids, input_full[[event_col]])] %in% TRUE),
+        all(input_screened$Testing[match(common_ids, input_screened[[event_col]])] %in% TRUE)
+    )
+    full_idx <- match(
+        common_ids,
+        meta_full[[event_col]]
+    )
+    screened_idx <- match(
+        common_ids,
+        meta_screened[[event_col]]
+    )
+    Common_metadata <- meta_full[
+        full_idx,
+        ,
+        drop = FALSE
+    ]
+    Common_metadata$Full_prediction_row <-
+        full_idx
+    Common_metadata$Screened_prediction_row <-
+        screened_idx
+    stopifnot(
+        all(
+            Common_metadata[[event_col]] ==
+                meta_screened[[event_col]][screened_idx]
+        ),
+        all(
+            as.character(Common_metadata$Group) ==
+            as.character(
+                meta_screened$Group[screened_idx]
+            )
+        ),
+        all(
+            Common_metadata$Merged_filename ==
+                meta_screened$Merged_filename[screened_idx]
+        )
+    )
+    # Confirm that measured PE expression uses the same scale.
+    measured_full <- as.numeric(
+        Pred_raw[full_idx, exploratory_channel]
+    )
+    measured_screened <- as.numeric(
+        Pred_raw_screened[
+            screened_idx,
+            exploratory_channel
+        ]
+    )
+    stopifnot(
+        isTRUE(all.equal(
+            measured_full,
+            measured_screened,
+            tolerance = validation_tolerance,
+            check.attributes = FALSE
+        ))
+    )
+    Cell_overlap_summary <- tibble::tibble(
+        N_Input = nrow(input_full),
+        N_Training_full = length(train_full_ids),
+        N_Training_screened = length(train_screened_ids),
+        N_Common_training = length(
+            intersect(
+                train_full_ids,
+                train_screened_ids
+            )
+        ),
+        Identical_training_split =
+            same_training_split,
+        N_Predicted_full = nrow(meta_full),
+        N_Predicted_screened = nrow(meta_screened),
+        N_Common_predicted = length(common_ids),
+        Common_pct_full =
+            100 * length(common_ids) /
+            nrow(meta_full),
+        Common_pct_screened =
+            100 * length(common_ids) /
+            nrow(meta_screened),
+        Identical_prediction_cells =
+            setequal(
+                meta_full[[event_col]],
+                meta_screened[[event_col]]
+            )
+    )
+    if (!same_training_split) {
+        warning(
+            "Training populations differ between models. ",
+            "QC5 uses cells held out from both models, ",
+            "but the comparison includes training-split effects."
+        )
+    }
+    # --------------------------------------------------------
+    # 5. Summarize matched cells by experimental group
+    # --------------------------------------------------------
+    Group_overlap_summary <- dplyr::bind_rows(
+        lapply(
+            GROUP_ORDER,
+            function(g) {
+                n_full <- sum(meta_full$Group == g)
+                n_screened <- sum(
+                    meta_screened$Group == g
+                )
+                n_common <- sum(
+                    Common_metadata$Group == g
+                )
+                tibble::tibble(
+                    Group = g,
+                    N_Full = n_full,
+                    N_Screened = n_screened,
+                    N_Common = n_common,
+                    Common_pct_full =
+                        100 * n_common / n_full,
+                    Common_pct_screened =
+                        100 * n_common / n_screened
+                )
+            }
+        )
+    )
+    # --------------------------------------------------------
+    # 6. Internal statistical functions
+    # --------------------------------------------------------
+    safe_cor <- function(
+        x,
+        y,
+        method = "spearman"
+    ) {
+        keep <- is.finite(x) & is.finite(y)
+        x <- x[keep]
+        y <- y[keep]
+        if (
+            length(x) < 3L ||
+            !isTRUE(stats::sd(x) > 0) ||
+            !isTRUE(stats::sd(y) > 0)
+        ) {
+            return(NA_real_)
+        }
+        stats::cor(
+            x,
+            y,
+            method = method
+        )
+    }
+    safe_median <- function(x) {
+        x <- x[is.finite(x)]
+        if (length(x)) {
+            median(x)
+        } else {
+            NA_real_
+        }
+    }
+    calculate_metrics <- function(
+        measured,
+        predicted
+    ) {
+        keep <- is.finite(measured) &
+            is.finite(predicted)
+        measured <- measured[keep]
+        predicted <- predicted[keep]
+        n <- length(measured)
+        Pearson <- safe_cor(
+            measured,
+            predicted,
+            method = "pearson"
+        )
+        Spearman <- safe_cor(
+            measured,
+            predicted
+        )
+        R2 <- if (
+            n >= 3L &&
+            isTRUE(stats::sd(measured) > 0)
+        ) {
+            1 -
+                sum((measured - predicted)^2) /
+                sum((measured - mean(measured))^2)
+        } else {
+            NA_real_
+        }
+        RMSE <- if (n > 0L) {
+            sqrt(
+                mean((measured - predicted)^2)
+            )
+        } else {
+            NA_real_
+        }
+        QC_pass <-
+            n >= min_test_cells &&
+            is.finite(Spearman) &&
+            is.finite(R2) &&
+            Spearman >= spearman_cutoff &&
+            R2 > r2_cutoff
+        tibble::tibble(
+            N_Test = n,
+            Pearson = Pearson,
+            Spearman = Spearman,
+            R2 = R2,
+            RMSE = RMSE,
+            QC_pass = QC_pass
+        )
+    }
+    get_direction <- function(
+        delta,
+        cutoff
+    ) {
+        if (!is.finite(delta)) {
+            return(NA_character_)
+        }
+        if (abs(delta) <= cutoff) {
+            return("Near zero")
+        }
+        if (delta > 0) {
+            return(paste0(group2, " higher"))
+        }
+        paste0(group1, " higher")
+    }
+    calculate_tissue_effect <- function(
+        expression,
+        groups
+    ) {
+        keep <- is.finite(expression) &
+            groups %in% GROUP_ORDER
+        expression <- expression[keep]
+        groups <- groups[keep]
+        x <- expression[groups == group1]
+        y <- expression[groups == group2]
+        n1 <- length(x)
+        n2 <- length(y)
+        delta <- safe_median(y) -
+            safe_median(x)
+        pooled_sd <- if (n1 + n2 >= 2L) {
+            stats::sd(c(x, y))
+        } else {
+            NA_real_
+        }
+        standardized_delta <- if (
+            is.finite(delta) &&
+            isTRUE(pooled_sd > 0)
+        ) {
+            delta / pooled_sd
+        } else {
+            NA_real_
+        }
+        rank_effect <- NA_real_
+        if (n1 > 0L && n2 > 0L) {
+            ranks <- rank(
+                c(x, y),
+                ties.method = "average"
+            )
+            auc <- (
+                sum(
+                    ranks[n1 + seq_len(n2)]
+                ) -
+                as.double(n2) * (n2 + 1) / 2
+            ) / (
+                as.double(n1) * n2
+            )
+            rank_effect <- 2 * auc - 1
+        }
+        list(
+            N_group1 = n1,
+            N_group2 = n2,
+            Difference = delta,
+            Standardized_difference =
+                standardized_delta,
+            Rank_effect =
+                rank_effect
+        )
+    }
+    # --------------------------------------------------------
+    # 7. Validate background-corrected matrices
+    #
+    # Uses the official InfinityFlow residual formula.
+    # Validation is performed on each model's complete
+    # prediction population, not just the common cells.
+    # --------------------------------------------------------
+    validate_bgc <- function(
+        raw,
+        bgc,
+        model
+    ) {
+        if (event_col %in% colnames(bgc)) {
+            stopifnot(
+                identical(
+                    as.numeric(raw[, event_col]),
+                    as.numeric(bgc[, event_col])
+                )
+            )
+        }
+        dplyr::bind_rows(
+            lapply(
+                seq_len(nrow(antibodies)),
+                function(i) {
+                    ab_file <- antibodies$Filename[i]
+                    iso_file <-
+                        antibodies$Isotype_filename[i]
+                    x <- as.numeric(raw[, iso_file])
+                    y <- as.numeric(raw[, ab_file])
+                    observed <- as.numeric(bgc[, ab_file])
+                    keep <- is.finite(x) &
+                        is.finite(y)
+                    error <- NA_real_
+                    pass <- FALSE
+                    if (
+                        sum(keep) >= 3L &&
+                        isTRUE(stats::sd(x[keep]) > 0)
+                    ) {
+                        fit <- stats::lm.fit(
+                            x = cbind(
+                                1,
+                                x[keep]
+                            ),
+                            y = y[keep]
+                        )
+                        intercept <- fit$coefficients[1]
+                        slope <- fit$coefficients[2]
+                        expected <- (
+                            y -
+                            slope * x -
+                            intercept
+                        ) / sqrt(1 + slope^2)
+                        valid <- is.finite(expected) &
+                            is.finite(observed)
+                        if (any(valid)) {
+                            difference <- abs(
+                                expected[valid] -
+                                observed[valid]
+                            )
+                            error <- max(difference)
+                            pass <-
+                                identical(
+                                    is.finite(expected),
+                                    is.finite(observed)
+                                ) &&
+                                all(
+                                    difference <=
+                                    validation_tolerance *
+                                    pmax(
+                                        1,
+                                        abs(expected[valid])
+                                    )
+                                )
+                        }
+                    }
+                    tibble::tibble(
+                        Model = model,
+                        Filename = ab_file,
+                        Target = antibodies$Target[i],
+                        Max_error = error,
+                        Validation_pass = pass
+                    )
+                }
+            )
+        )
+    }
+    Correction_validation <- dplyr::bind_rows(
+        validate_bgc(
+            Pred_raw,
+            Pred_bgc,
+            "Full"
+        ),
+        validate_bgc(
+            Pred_raw_screened,
+            Pred_bgc_screened,
+            "Screened"
+        )
+    )
+    if (any(!Correction_validation$Validation_pass)) {
+        print(
+            Correction_validation %>%
+                dplyr::filter(
+                    !Validation_pass
+                )
+        )
+        stop(
+            "Background-corrected matrix validation failed. ",
+            "Check row alignment or constant isotype predictions."
+        )
+    }
+    # --------------------------------------------------------
+    # 8. Compare prediction accuracy on identical held-out cells
+    # --------------------------------------------------------
+    common_groups <- as.character(
+        Common_metadata$Group
+    )
+    common_wells <- as.character(
+        Common_metadata$Merged_filename
+    )
+    Prediction_comparison_list <- vector(
+        "list",
+        nrow(annotation)
+    )
+    for (i in seq_len(nrow(annotation))) {
+        ab_file <- annotation$Filename[i]
+        own_idx <- which(
+            common_wells == ab_file
+        )
+        Prediction_comparison_list[[i]] <-
+            dplyr::bind_rows(
+                lapply(
+                    c("All", GROUP_ORDER),
+                    function(g) {
+                        idx <- own_idx
+                        if (g != "All") {
+                            idx <- idx[
+                                common_groups[idx] == g
+                            ]
+                        }
+                        measured <- measured_full[idx]
+                        full <- as.numeric(
+                            Pred_raw[
+                                full_idx[idx],
+                                ab_file
+                            ]
+                        )
+                        screened <- as.numeric(
+                            Pred_raw_screened[
+                                screened_idx[idx],
+                                ab_file
+                            ]
+                        )
+                        # Both models must be evaluated
+                        # on exactly the same finite cells.
+                        keep <- is.finite(measured) &
+                            is.finite(full) &
+                            is.finite(screened)
+                        metrics_full <- calculate_metrics(
+                            measured[keep],
+                            full[keep]
+                        )
+                        metrics_screened <- calculate_metrics(
+                            measured[keep],
+                            screened[keep]
+                        )
+                        dplyr::bind_cols(
+                            tibble::tibble(
+                                Filename = ab_file,
+                                Target = annotation$Target[i],
+                                Isotype = annotation$Isotype[i],
+                                Type = annotation$Type[i],
+                                Group = g
+                            ),
+                            dplyr::bind_rows(
+                                Full = metrics_full,
+                                Screened = metrics_screened,
+                                .id = "Model"
+                            )
+                        )
+                    }
+                )
+            )
+    }
+    Prediction_comparison <- dplyr::bind_rows(
+        Prediction_comparison_list
+    )
+    Prediction_summary <- Prediction_comparison %>%
+        dplyr::group_by(
+            Model,
+            Type,
+            Group
+        ) %>%
+        dplyr::summarise(
+            N_Targets = dplyr::n(),
+            N_Sufficient = sum(
+                N_Test >= min_test_cells
+            ),
+            Median_test_cells = median(N_Test),
+            Median_Pearson = safe_median(
+                Pearson[N_Test >= min_test_cells]
+            ),
+            Median_Spearman = safe_median(
+                Spearman[N_Test >= min_test_cells]
+            ),
+            Median_R2 = safe_median(
+                R2[N_Test >= min_test_cells]
+            ),
+            Median_RMSE = safe_median(
+                RMSE[N_Test >= min_test_cells]
+            ),
+            N_QC_pass = sum(QC_pass),
+            Pass_pct = 100 * mean(QC_pass),
+            .groups = "drop"
+        )
+    Prediction_comparison_wide <-
+        Prediction_comparison %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Isotype,
+            Type,
+            Group,
+            Model,
+            N_Test,
+            Spearman,
+            Pearson,
+            R2,
+            RMSE,
+            QC_pass
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Model,
+            values_from = c(
+                N_Test,
+                Spearman,
+                Pearson,
+                R2,
+                RMSE,
+                QC_pass
+            )
+        ) %>%
+        dplyr::mutate(
+            Spearman_change =
+                Spearman_Screened -
+                Spearman_Full,
+            R2_change =
+                R2_Screened -
+                R2_Full
+        )
+    # --------------------------------------------------------
+    # 9. Compare isotype dependence and expression stability
+    # --------------------------------------------------------
+    Stability_list <- vector(
+        "list",
+        nrow(antibodies)
+    )
+    Tissue_effect_list <- vector(
+        "list",
+        nrow(antibodies)
+    )
+    for (i in seq_len(nrow(antibodies))) {
+        ab_file <- antibodies$Filename[i]
+        iso_file <- antibodies$Isotype_filename[i]
+        raw_full <- as.numeric(
+            Pred_raw[full_idx, ab_file]
+        )
+        raw_screened <- as.numeric(
+            Pred_raw_screened[screened_idx, ab_file]
+        )
+        iso_full <- as.numeric(
+            Pred_raw[full_idx, iso_file]
+        )
+        iso_screened <- as.numeric(
+            Pred_raw_screened[screened_idx, iso_file]
+        )
+        bgc_full <- as.numeric(
+            Pred_bgc[full_idx, ab_file]
+        )
+        bgc_screened <- as.numeric(
+            Pred_bgc_screened[screened_idx, ab_file]
+        )
+        # Common finite cells across both models.
+        finite_all <-
+            is.finite(raw_full) &
+            is.finite(raw_screened) &
+            is.finite(iso_full) &
+            is.finite(iso_screened) &
+            is.finite(bgc_full) &
+            is.finite(bgc_screened)
+        Stability_list[[i]] <- dplyr::bind_rows(
+            lapply(
+                c("All", GROUP_ORDER),
+                function(g) {
+                    idx <- which(finite_all)
+                    if (g != "All") {
+                        idx <- idx[
+                            common_groups[idx] == g
+                        ]
+                    }
+                    tibble::tibble(
+                        Filename = ab_file,
+                        Target = antibodies$Target[i],
+                        Isotype = antibodies$Isotype[i],
+                        Group = g,
+                        N_Common = length(idx),
+                        Raw_model_cor = safe_cor(
+                            raw_full[idx],
+                            raw_screened[idx]
+                        ),
+                        BGC_model_cor = safe_cor(
+                            bgc_full[idx],
+                            bgc_screened[idx]
+                        ),
+                        Isotype_model_cor = safe_cor(
+                            iso_full[idx],
+                            iso_screened[idx]
+                        ),
+                        Raw_iso_Full = safe_cor(
+                            raw_full[idx],
+                            iso_full[idx]
+                        ),
+                        Raw_iso_Screened = safe_cor(
+                            raw_screened[idx],
+                            iso_screened[idx]
+                        ),
+                        BGC_iso_Full = safe_cor(
+                            bgc_full[idx],
+                            iso_full[idx]
+                        ),
+                        BGC_iso_Screened = safe_cor(
+                            bgc_screened[idx],
+                            iso_screened[idx]
+                        )
+                    )
+                }
+            )
+        )
+        # ----------------------------------------------------
+        # 10. Compare corrected tissue differences
+        #
+        # Both models use the same predicted cells.
+        # Standardization is performed separately by model.
+        # ----------------------------------------------------
+        idx <- which(
+            finite_all &
+                common_groups %in% GROUP_ORDER
+        )
+        full_effect <- calculate_tissue_effect(
+            bgc_full[idx],
+            common_groups[idx]
+        )
+        screened_effect <- calculate_tissue_effect(
+            bgc_screened[idx],
+            common_groups[idx]
+        )
+        Tissue_effect_list[[i]] <- tibble::tibble(
+            Filename = ab_file,
+            Target = antibodies$Target[i],
+            Isotype = antibodies$Isotype[i],
+            N_Common_group1 =
+                full_effect$N_group1,
+            N_Common_group2 =
+                full_effect$N_group2,
+            BGC_difference_Full =
+                full_effect$Difference,
+            BGC_difference_Screened =
+                screened_effect$Difference,
+            BGC_std_Full =
+                full_effect$Standardized_difference,
+            BGC_std_Screened =
+                screened_effect$Standardized_difference,
+            BGC_rank_Full =
+                full_effect$Rank_effect,
+            BGC_rank_Screened =
+                screened_effect$Rank_effect,
+            Direction_Full = get_direction(
+                full_effect$Standardized_difference,
+                min_effect_bgc_sd
+            ),
+            Direction_Screened = get_direction(
+                screened_effect$Standardized_difference,
+                min_effect_bgc_sd
+            )
+        )
+        if (verbose && i %% 50L == 0L) {
+            message(
+                "Evaluated ",
+                i,
+                "/",
+                nrow(antibodies),
+                " antibodies"
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 11. Summarize cell-level robustness
+    # --------------------------------------------------------
+    Stability_QC <- dplyr::bind_rows(
+        Stability_list
+    ) %>%
+        dplyr::mutate(
+            Raw_background_reduction =
+                abs(Raw_iso_Full) -
+                abs(Raw_iso_Screened),
+            BGC_background_reduction =
+                abs(BGC_iso_Full) -
+                abs(BGC_iso_Screened),
+            Sufficient_common_cells =
+                N_Common >= min_common_cells,
+            BGC_stable =
+                Sufficient_common_cells &
+                is.finite(BGC_model_cor) &
+                BGC_model_cor >=
+                    bgc_stability_cutoff,
+            Residual_background_Full =
+                abs(BGC_iso_Full) >=
+                    residual_cor_cutoff,
+            Residual_background_Screened =
+                abs(BGC_iso_Screened) >=
+                    residual_cor_cutoff
+        )
+    Stability_summary <- Stability_QC %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            N_Assessable = sum(
+                Sufficient_common_cells &
+                    is.finite(BGC_model_cor)
+            ),
+            Median_raw_model_cor = safe_median(
+                Raw_model_cor
+            ),
+            Median_bgc_model_cor = safe_median(
+                BGC_model_cor
+            ),
+            Median_raw_iso_Full = safe_median(
+                abs(Raw_iso_Full)
+            ),
+            Median_raw_iso_Screened = safe_median(
+                abs(Raw_iso_Screened)
+            ),
+            Median_bgc_iso_Full = safe_median(
+                abs(BGC_iso_Full)
+            ),
+            Median_bgc_iso_Screened = safe_median(
+                abs(BGC_iso_Screened)
+            ),
+            N_BGC_stable = sum(BGC_stable),
+            N_Residual_Full = sum(
+                Residual_background_Full,
+                na.rm = TRUE
+            ),
+            N_Residual_Screened = sum(
+                Residual_background_Screened,
+                na.rm = TRUE
+            ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 12. Retrieve measured tissue differences from QC4
+    # --------------------------------------------------------
+    stopifnot(
+        identical(
+            Group_difference_QC$Settings$group1,
+            group1
+        ),
+        identical(
+            Group_difference_QC$Settings$group2,
+            group2
+        )
+    )
+    Measured_reference <-
+        Group_difference_QC$Group_difference_QC %>%
+        dplyr::select(
+            Filename,
+            Full_input_adjusted_difference,
+            Full_input_supported
+        )
+    stopifnot(
+        !anyDuplicated(Measured_reference$Filename),
+        setequal(
+            Measured_reference$Filename,
+            antibodies$Filename
+        )
+    )
+    Tissue_effect_QC <- dplyr::bind_rows(
+        Tissue_effect_list
+    ) %>%
+        dplyr::left_join(
+            Measured_reference,
+            by = "Filename"
+        ) %>%
+        dplyr::mutate(
+            Sufficient_common_cells =
+                N_Common_group1 >= min_common_cells &
+                N_Common_group2 >= min_common_cells,
+            Direction_measured = vapply(
+                Full_input_adjusted_difference,
+                get_direction,
+                character(1),
+                cutoff = min_effect_asinh
+            ),
+            Direction_measured = dplyr::if_else(
+                Full_input_supported %in% TRUE,
+                Direction_measured,
+                NA_character_
+            ),
+            Direction_status = dplyr::case_when(
+                !Sufficient_common_cells ~
+                    "Insufficient common cells",
+                is.na(Direction_Full) |
+                    is.na(Direction_Screened) ~
+                    "Not assessable",
+                Direction_Full == "Near zero" &
+                    Direction_Screened == "Near zero" ~
+                    "Both near zero",
+                Direction_Full == "Near zero" ~
+                    "Screened difference only",
+                Direction_Screened == "Near zero" ~
+                    "Full difference only",
+                Direction_Full == Direction_Screened ~
+                    "Concordant",
+                TRUE ~
+                    "Direction reversed"
+            ),
+            Measured_concordant_Full =
+                Sufficient_common_cells &
+                Full_input_supported %in% TRUE &
+                !is.na(Direction_measured) &
+                !is.na(Direction_Full) &
+                Direction_measured != "Near zero" &
+                Direction_measured == Direction_Full,
+            Measured_concordant_Screened =
+                Sufficient_common_cells &
+                Full_input_supported %in% TRUE &
+                !is.na(Direction_measured) &
+                !is.na(Direction_Screened) &
+                Direction_measured != "Near zero" &
+                Direction_measured == Direction_Screened,
+            BGC_effect_change =
+                BGC_std_Screened -
+                BGC_std_Full
+        )
+    Tissue_effect_summary <- Tissue_effect_QC %>%
+        dplyr::count(
+            Direction_status,
+            name = "N_Antibodies"
+        )
+    valid_effects <- Tissue_effect_QC %>%
+        dplyr::filter(
+            Sufficient_common_cells
+        )
+    Effect_correlations <- tibble::tibble(
+        Comparison = c(
+            "Full vs screened corrected effect",
+            "Full vs screened rank effect",
+            "Measured vs full corrected effect",
+            "Measured vs screened corrected effect"
+        ),
+        Spearman = c(
+            safe_cor(
+                valid_effects$BGC_std_Full,
+                valid_effects$BGC_std_Screened
+            ),
+            safe_cor(
+                valid_effects$BGC_rank_Full,
+                valid_effects$BGC_rank_Screened
+            ),
+            safe_cor(
+                valid_effects$Full_input_adjusted_difference[
+                    valid_effects$Full_input_supported %in% TRUE
+                ],
+                valid_effects$BGC_std_Full[
+                    valid_effects$Full_input_supported %in% TRUE
+                ]
+            ),
+            safe_cor(
+                valid_effects$Full_input_adjusted_difference[
+                    valid_effects$Full_input_supported %in% TRUE
+                ],
+                valid_effects$BGC_std_Screened[
+                    valid_effects$Full_input_supported %in% TRUE
+                ]
+            )
+        )
+    )
+    # --------------------------------------------------------
+    # 13. Integrate prediction accuracy across both tissues
+    # --------------------------------------------------------
+    Target_prediction_support <-
+        Prediction_comparison_wide %>%
+        dplyr::filter(
+            Type == "Antibody",
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::group_by(Filename) %>%
+        dplyr::summarise(
+            Min_test_cells = min(N_Test_Full),
+            Prediction_pass_Full =
+                all(QC_pass_Full %in% TRUE),
+            Prediction_pass_Screened =
+                all(QC_pass_Screened %in% TRUE),
+            Min_Spearman_Full =
+                if (all(is.finite(Spearman_Full))) {
+                    min(Spearman_Full)
+                } else {
+                    NA_real_
+                },
+            Min_Spearman_Screened =
+                if (all(is.finite(Spearman_Screened))) {
+                    min(Spearman_Screened)
+                } else {
+                    NA_real_
+                },
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 14. Integrate cell-level corrected expression stability
+    # --------------------------------------------------------
+    Target_stability <- Stability_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::group_by(Filename) %>%
+        dplyr::summarise(
+            BGC_assessable_both = all(
+                Sufficient_common_cells &
+                is.finite(BGC_model_cor)
+            ),
+            BGC_stable_both =
+                all(BGC_stable),
+            Min_BGC_model_cor =
+                if (all(is.finite(BGC_model_cor))) {
+                    min(BGC_model_cor)
+                } else {
+                    NA_real_
+                },
+            Low_residual_Full =
+                all(is.finite(BGC_iso_Full)) &&
+                all(
+                    abs(BGC_iso_Full) <
+                        residual_cor_cutoff
+                ),
+            Low_residual_Screened =
+                all(is.finite(BGC_iso_Screened)) &&
+                all(
+                    abs(BGC_iso_Screened) <
+                        residual_cor_cutoff
+                ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 15. Retrieve measured staining evidence from QC3
+    # --------------------------------------------------------
+    Staining_support_data <- Background_correction_QC$Background_QC %>%
+        dplyr::filter(Group %in% GROUP_ORDER)
+    stopifnot(!anyDuplicated(Staining_support_data[, c("Filename", "Group")]))
+    Staining_support <- Staining_support_data %>%
+        dplyr::group_by(Filename) %>%
+        dplyr::summarise(
+            Staining_assessable = dplyr::n_distinct(Group) == length(GROUP_ORDER) && all(
+                Sufficient_measured_cells &
+                is.finite(
+                    Median_signal_above_isotype
+                )
+            ),
+            Staining_above_isotype_any = any(
+                Staining_status ==
+                    "Above matched isotype",
+                na.rm = TRUE
+            ),
+            Staining_above_isotype_both = dplyr::n_distinct(Group) == length(GROUP_ORDER) && all(
+                Staining_status ==
+                    "Above matched isotype"
+            ),
+            Max_staining_AUC =
+                if (any(is.finite(Staining_AUC))) {
+                    max(
+                        Staining_AUC[
+                            is.finite(Staining_AUC)
+                        ]
+                    )
+                } else {
+                    NA_real_
+                },
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 16. Final antibody-level robustness table
+    # --------------------------------------------------------
+    Target_QC <- Tissue_effect_QC %>%
+        dplyr::left_join(
+            Target_prediction_support,
+            by = "Filename"
+        ) %>%
+        dplyr::left_join(
+            Target_stability,
+            by = "Filename"
+        ) %>%
+        dplyr::left_join(
+            Staining_support,
+            by = "Filename"
+        ) %>%
+        dplyr::mutate(
+            Robustness_class = dplyr::case_when(
+                Min_test_cells < min_test_cells |
+                    !BGC_assessable_both ~
+                    "Insufficient validation",
+                Prediction_pass_Full &
+                    Prediction_pass_Screened &
+                    BGC_stable_both ~
+                    "Robust across models",
+                Prediction_pass_Screened &
+                    !Prediction_pass_Full ~
+                    "Screened model supported",
+                Prediction_pass_Full &
+                    !Prediction_pass_Screened ~
+                    "Full model dependent",
+                Prediction_pass_Full &
+                    Prediction_pass_Screened &
+                    !BGC_stable_both ~
+                    "Corrected expression unstable",
+                TRUE ~
+                    "Limited prediction support"
+            ),
+            Conservative_feature =
+                Robustness_class ==
+                    "Robust across models" &
+                Low_residual_Full &
+                Low_residual_Screened &
+                Staining_assessable %in% TRUE &
+                Staining_above_isotype_any %in% TRUE,
+            Robust_tissue_candidate =
+                Conservative_feature &
+                Direction_status == "Concordant" &
+                Measured_concordant_Full &
+                Measured_concordant_Screened
+        )
+    Robustness_summary <- Target_QC %>%
+        dplyr::count(
+            Robustness_class,
+            name = "N_Antibodies"
+        )
+    # --------------------------------------------------------
+    # 17. Plot 1: prediction accuracy comparison
+    # --------------------------------------------------------
+    Prediction_plot_data <- Prediction_comparison %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER,
+            N_Test >= min_test_cells
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Spearman,
+                R2
+            ),
+            names_to = "Metric",
+            values_to = "Value"
+        ) %>%
+        dplyr::filter(is.finite(Value)) %>%
+        dplyr::mutate(
+            Model = factor(
+                Model,
+                levels = MODEL_ORDER
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_prediction_accuracy <- NULL
+    if (nrow(Prediction_plot_data) > 0L) {
+        p_prediction_accuracy <- ggplot2::ggplot(
+            Prediction_plot_data,
+            ggplot2::aes(
+                x = Model,
+                y = Value,
+                fill = Model
+            )
+        ) +
+            ggplot2::geom_line(
+                ggplot2::aes(group = Filename),
+                colour = "#BDBDBD",
+                linewidth = 0.25,
+                alpha = 0.4
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                fill = "white",
+                outlier.shape = NA
+            ) +
+            ggplot2::facet_grid(
+                Metric + Type ~ Group,
+                scales = "free_y"
+            ) +
+            ggplot2::scale_fill_manual(
+                values = MODEL_COLORS
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = NULL,
+                title = "Full versus screened prediction accuracy"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+    }
+    # --------------------------------------------------------
+    # 18. Plot 2: background association
+    # --------------------------------------------------------
+    Background_plot_data <- Stability_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::select(
+            Filename,
+            Group,
+            Raw_iso_Full,
+            Raw_iso_Screened,
+            BGC_iso_Full,
+            BGC_iso_Screened
+        ) %>%
+        tidyr::pivot_longer(
+            cols = -c(Filename, Group),
+            names_to = c("Correction", "Model"),
+            names_pattern = "(Raw|BGC)_iso_(Full|Screened)",
+            values_to = "Correlation"
+        ) %>%
+        dplyr::mutate(
+            Abs_correlation =
+                abs(Correlation),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            ),
+            Model = factor(
+                Model,
+                levels = MODEL_ORDER
+            ),
+            Correction = factor(
+                Correction,
+                levels = c("Raw", "BGC"),
+                labels = c(
+                    "Before correction",
+                    "After correction"
+                )
+            )
+        )
+    p_background <- ggplot2::ggplot(
+        Background_plot_data,
+        ggplot2::aes(
+            x = Model,
+            y = Abs_correlation,
+            fill = Model
+        )
+    ) +
+        ggplot2::geom_line(
+            ggplot2::aes(group = Filename),
+            colour = "#BDBDBD",
+            linewidth = 0.25,
+            alpha = 0.4
+        ) +
+        ggplot2::geom_violin(
+            trim = TRUE,
+            alpha = 0.6
+        ) +
+        ggplot2::geom_boxplot(
+            width = 0.13,
+            fill = "white",
+            outlier.shape = NA
+        ) +
+        ggplot2::geom_hline(
+            yintercept = residual_cor_cutoff,
+            linetype = "dotted"
+        ) +
+        ggplot2::facet_grid(
+            Correction ~ Group
+        ) +
+        ggplot2::scale_fill_manual(
+            values = MODEL_COLORS
+        ) +
+        ggplot2::scale_y_continuous(
+            limits = c(0, 1)
+        ) +
+        ggplot2::labs(
+            x = NULL,
+            y = "|Spearman correlation with isotype|",
+            title = "Backbone dependence of PE background"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 19. Plot 3: cell-level expression stability
+    # --------------------------------------------------------
+    Stability_plot_data <- Stability_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER,
+            Sufficient_common_cells
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Raw_model_cor,
+                BGC_model_cor
+            ),
+            names_to = "Expression",
+            values_to = "Correlation"
+        ) %>%
+        dplyr::mutate(
+            Expression = factor(
+                Expression,
+                levels = c(
+                    "Raw_model_cor",
+                    "BGC_model_cor"
+                ),
+                labels = c(
+                    "Uncorrected",
+                    "Background corrected"
+                )
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_cell_stability <- NULL
+    if (nrow(Stability_plot_data) > 0L) {
+        p_cell_stability <- ggplot2::ggplot(
+            Stability_plot_data,
+            ggplot2::aes(
+                x = Group,
+                y = Correlation,
+                fill = Group
+            )
+        ) +
+            ggplot2::geom_hline(
+                yintercept = bgc_stability_cutoff,
+                linetype = "dashed",
+                colour = "#999999"
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                fill = "white",
+                outlier.shape = NA
+            ) +
+            ggplot2::geom_jitter(
+                width = 0.12,
+                size = 0.8,
+                alpha = 0.4
+            ) +
+            ggplot2::facet_wrap(
+                ~ Expression
+            ) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::scale_y_continuous(
+                limits = c(-1, 1)
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = "Full-screened Spearman correlation",
+                title = "Cell-level protein expression stability"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+    }
+    # --------------------------------------------------------
+    # 20. Plot 4: corrected tissue difference stability
+    # --------------------------------------------------------
+    DIRECTION_COLORS <- c(
+        "Concordant" = "#69A9A4",
+        "Direction reversed" = "#D87A91",
+        "Both near zero" = "#D5D8DB",
+        "Full difference only" = "#8C96C6",
+        "Screened difference only" = "#D5A54E",
+        "Insufficient common cells" = "#BDBDBD",
+        "Not assessable" = "#777777"
+    )
+    p_tissue_effect <- Tissue_effect_QC %>%
+        dplyr::filter(
+            Sufficient_common_cells
+        ) %>%
+        ggplot2::ggplot(
+            ggplot2::aes(
+                x = BGC_std_Full,
+                y = BGC_std_Screened,
+                colour = Direction_status
+            )
+        ) +
+        ggplot2::geom_abline(
+            slope = 1,
+            intercept = 0,
+            linetype = "dashed",
+            colour = "#999999"
+        ) +
+        ggplot2::geom_vline(
+            xintercept = 0,
+            linewidth = 0.4
+        ) +
+        ggplot2::geom_hline(
+            yintercept = 0,
+            linewidth = 0.4
+        ) +
+        ggplot2::geom_point(
+            size = 2.3,
+            alpha = 0.8,
+            na.rm = TRUE
+        ) +
+        ggplot2::scale_colour_manual(
+            values = DIRECTION_COLORS
+        ) +
+        ggplot2::coord_equal() +
+        ggplot2::labs(
+            x = "Full-backbone standardized difference",
+            y = "Screened-backbone standardized difference",
+            title = "Tissue difference robustness",
+            subtitle = paste0(
+                group2,
+                " - ",
+                group1
+            )
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "bottom"
+        )
+    # --------------------------------------------------------
+    # 21. Plot 5: measured versus corrected tissue effects
+    # --------------------------------------------------------
+    Measured_plot_data <- Tissue_effect_QC %>%
+        dplyr::filter(
+            Full_input_supported,
+            Sufficient_common_cells
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                BGC_std_Full,
+                BGC_std_Screened
+            ),
+            names_to = "Model",
+            names_prefix = "BGC_std_",
+            values_to = "Corrected_effect"
+        ) %>%
+        dplyr::mutate(
+            Model = factor(
+                Model,
+                levels = MODEL_ORDER
+            )
+        )
+    p_measured_concordance <- NULL
+    if (nrow(Measured_plot_data) > 0L) {
+        p_measured_concordance <- ggplot2::ggplot(
+            Measured_plot_data,
+            ggplot2::aes(
+                x = Full_input_adjusted_difference,
+                y = Corrected_effect,
+                colour = Model
+            )
+        ) +
+            ggplot2::geom_vline(
+                xintercept = 0,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = 0,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_point(
+                size = 2.2,
+                alpha = 0.8,
+                na.rm = TRUE
+            ) +
+            ggplot2::facet_wrap(
+                ~ Model
+            ) +
+            ggplot2::scale_colour_manual(
+                values = MODEL_COLORS
+            ) +
+            ggplot2::labs(
+                x = "Measured isotype-adjusted difference (asinh)",
+                y = "Standardized corrected tissue difference",
+                title = "Measured tissue difference concordance"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+    }
+    # --------------------------------------------------------
+    # 22. Plot 6: robustness by isotype class
+    # --------------------------------------------------------
+    Isotype_robustness <- Target_QC %>%
+        dplyr::group_by(Isotype) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            N_Assessable = sum(
+                BGC_assessable_both
+            ),
+            Median_BGC_stability = safe_median(
+                Min_BGC_model_cor
+            ),
+            N_Robust = sum(
+                Robustness_class ==
+                    "Robust across models"
+            ),
+            N_Conservative = sum(
+                Conservative_feature,
+                na.rm = TRUE
+            ),
+            N_Tissue_candidates = sum(
+                Robust_tissue_candidate,
+                na.rm = TRUE
+            ),
+            .groups = "drop"
+        )
+    p_isotype_robustness <- ggplot2::ggplot(
+        Target_QC,
+        ggplot2::aes(
+            x = Isotype,
+            y = Min_BGC_model_cor
+        )
+    ) +
+        ggplot2::geom_hline(
+            yintercept = bgc_stability_cutoff,
+            linetype = "dashed",
+            colour = "#999999"
+        ) +
+        ggplot2::geom_boxplot(
+            fill = "#D5D8DB",
+            outlier.shape = NA,
+            width = 0.5
+        ) +
+        ggplot2::geom_jitter(
+            ggplot2::aes(
+                colour = Prediction_pass_Screened
+            ),
+            width = 0.15,
+            size = 1.8,
+            alpha = 0.65
+        ) +
+        ggplot2::scale_colour_manual(
+            values = c(
+                "TRUE" = "#69A9A4",
+                "FALSE" = "#D87A91"
+            ),
+            labels = c(
+                "TRUE" = "Screened QC pass",
+                "FALSE" = "Screened QC not passed"
+            )
+        ) +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+            x = NULL,
+            y = "Minimum within-group corrected correlation",
+            title = "Backbone robustness by isotype"
+        ) +
+        theme_cell()
+    # --------------------------------------------------------
+    # 23. Plot 7: final robustness classification
+    # --------------------------------------------------------
+    ROBUSTNESS_COLORS <- c(
+        "Robust across models" = "#69A9A4",
+        "Screened model supported" = "#8C96C6",
+        "Full model dependent" = "#D87A91",
+        "Corrected expression unstable" = "#D5A54E",
+        "Insufficient validation" = "#D5D8DB",
+        "Limited prediction support" = "#999999"
+    )
+    p_robustness_summary <- ggplot2::ggplot(
+        Robustness_summary,
+        ggplot2::aes(
+            x = reorder(
+                Robustness_class,
+                N_Antibodies
+            ),
+            y = N_Antibodies,
+            fill = Robustness_class
+        )
+    ) +
+        ggplot2::geom_col(
+            width = 0.7
+        ) +
+        ggplot2::geom_text(
+            ggplot2::aes(label = N_Antibodies),
+            hjust = -0.2,
+            size = 4
+        ) +
+        ggplot2::scale_fill_manual(
+            values = ROBUSTNESS_COLORS
+        ) +
+        ggplot2::scale_y_continuous(
+            expand = ggplot2::expansion(
+                mult = c(0, 0.15)
+            )
+        ) +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+            x = NULL,
+            y = "Number of antibodies",
+            title = "InfinityFlow backbone robustness"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 24. Define feature sets for Seurat
+    # --------------------------------------------------------
+    Feature_sets <- list(
+        All = Target_QC$Target,
+        Full_supported = Target_QC$Target[
+            Target_QC$Prediction_pass_Full %in% TRUE
+        ],
+        Screened_supported = Target_QC$Target[
+            Target_QC$Prediction_pass_Screened %in% TRUE
+        ],
+        Robust = Target_QC$Target[
+            Target_QC$Robustness_class ==
+                "Robust across models"
+        ],
+        Conservative = Target_QC$Target[
+            Target_QC$Conservative_feature %in% TRUE
+        ],
+        Robust_tissue_candidates = Target_QC$Target[
+            Target_QC$Robust_tissue_candidate %in% TRUE
+        ]
+    )
+    Feature_set_summary <- tibble::tibble(
+        Feature_set = names(Feature_sets),
+        N_Antibodies = lengths(Feature_sets)
+    )
+    # --------------------------------------------------------
+    # 25. Print summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n========================================\n")
+        cat("QC5. Backbone robustness\n")
+        cat("========================================\n\n")
+        cat("Cell overlap:\n")
+        print(
+            as.data.frame(Cell_overlap_summary),
+            row.names = FALSE
+        )
+        print(
+            as.data.frame(Group_overlap_summary),
+            row.names = FALSE
+        )
+        cat("\nPrediction accuracy:\n")
+        print(
+            as.data.frame(Prediction_summary),
+            row.names = FALSE
+        )
+        cat("\nExpression stability:\n")
+        print(
+            as.data.frame(Stability_summary),
+            row.names = FALSE
+        )
+        cat("\nTissue effects:\n")
+        print(
+            Tissue_effect_summary,
+            n = Inf
+        )
+        print(
+            Effect_correlations,
+            n = Inf
+        )
+        cat("\nRobustness classification:\n")
+        print(
+            Robustness_summary,
+            n = Inf
+        )
+        cat("\nFeature sets:\n")
+        print(
+            Feature_set_summary,
+            n = Inf
+        )
+        cat("\n========================================\n")
+    }
+    # --------------------------------------------------------
+    # 26. Return QC5 outputs
+    # --------------------------------------------------------
+    return(list(
+        Cell_overlap_summary =
+            Cell_overlap_summary,
+        Group_overlap_summary =
+            Group_overlap_summary,
+        Common_metadata =
+            Common_metadata,
+        Correction_validation =
+            Correction_validation,
+        Prediction_comparison =
+            Prediction_comparison,
+        Prediction_comparison_wide =
+            Prediction_comparison_wide,
+        Prediction_summary =
+            Prediction_summary,
+        Stability_QC =
+            Stability_QC,
+        Stability_summary =
+            Stability_summary,
+        Tissue_effect_QC =
+            Tissue_effect_QC,
+        Tissue_effect_summary =
+            Tissue_effect_summary,
+        Effect_correlations =
+            Effect_correlations,
+        Isotype_robustness =
+            Isotype_robustness,
+        Target_QC =
+            Target_QC,
+        Robustness_summary =
+            Robustness_summary,
+        Feature_sets =
+            Feature_sets,
+        Feature_set_summary =
+            Feature_set_summary,
+        plots = list(
+            Prediction_accuracy =
+                p_prediction_accuracy,
+            Background =
+                p_background,
+            Cell_stability =
+                p_cell_stability,
+            Tissue_effect =
+                p_tissue_effect,
+            Measured_concordance =
+                p_measured_concordance,
+            Isotype_robustness =
+                p_isotype_robustness,
+            Robustness_summary =
+                p_robustness_summary
+        ),
+        Settings = list(
+            group1 = group1,
+            group2 = group2,
+            min_test_cells =
+                min_test_cells,
+            min_common_cells =
+                min_common_cells,
+            spearman_cutoff =
+                spearman_cutoff,
+            r2_cutoff =
+                r2_cutoff,
+            bgc_stability_cutoff =
+                bgc_stability_cutoff,
+            residual_cor_cutoff =
+                residual_cor_cutoff,
+            min_effect_bgc_sd =
+                min_effect_bgc_sd,
+            min_effect_asinh =
+                min_effect_asinh,
+            colours = colours,
+            model_colours =
+                MODEL_COLORS
+        )
+    ))
 }

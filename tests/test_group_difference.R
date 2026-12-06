@@ -77,5 +77,6 @@ test_group_difference <- function(recovery, xp, pred, annotation) {
     }
     suppressWarnings(ggplot2::ggplot_build(p))
     suppressWarnings(ggplot2::ggplot_build(ranked_plot))
+    test_backbone_robustness(recovery, raw, bgc, annotation, background, qc)
     cat("PASS: tissue-effect signs, concordance, BGC alignment fallback and ranked candidate plots\n")
 }

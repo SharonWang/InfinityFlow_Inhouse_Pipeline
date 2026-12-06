@@ -12,6 +12,7 @@ source("tests/test_merge_backbone.R")
 source("tests/test_prediction_qc.R")
 source("tests/test_background_qc.R")
 source("tests/test_group_difference.R")
+source("tests/test_backbone_robustness.R")
 stopifnot(is.list(cell_qc_palettes))
 stopifnot(exists("get_fcs_metadata"), exists("theme_cell"))
 work <- tempfile("infinityflow_", tmpdir = tempdir())
@@ -116,7 +117,7 @@ run_tests <- function() {
         "qc_plate_layout", "qc_antibody_selection", "merge_fcs_for_infinityflow",
         "get_backbone_specification", "qc_cell_recovery", "qc_prediction_accuracy",
         "plot_prediction_targets", "qc_background_correction", "plot_background_targets",
-        "qc_group_difference", "plot_tissue_signature_candidates"),
+        "qc_group_difference", "plot_tissue_signature_candidates", "qc_backbone_robustness"),
         function(name) is.function(env[[name]]), logical(1))),
         is.list(env$cell_qc_palettes))
     # Check each function's own Roxygen block against its formal parameters.

@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes twenty-one functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes twenty-two functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -52,6 +52,7 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `plot_background_targets(...)` — plots selected antibodies before/after correction using matched sampled cells and full-data correlation labels.
 - `qc_group_difference(...)` — post-InfinityFlow QC4: compares measured and predicted tissue effects before/after isotype correction.
 - `plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)` — ranks preliminary supported candidates per enriched group.
+- `qc_backbone_robustness(...)` — post-InfinityFlow QC5: compares full/screened models on shared held-out cells and returns robustness classes and feature sets.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -170,11 +171,23 @@ p_signature <- plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L
 if (!is.null(p_signature)) print(p_signature)
 ```
 
+- Backbone robustness requires an independently fitted screened run and its own recovery-QC object. Use the same original event set and preserve event identities across both runs.
+- Only cells held out from both models enter comparisons. Training-split differences are reported and affect interpretation.
+- Both corrected matrices must match their own run-specific correction formula. Conservative features additionally require stable corrected expression, low residual isotype association, and measured staining support.
+
+```r
+Backbone_robustness_QC <- qc_backbone_robustness(Cell_recovery_QC,
+    Cell_recovery_QC_screened, Pred_raw, Pred_bgc, Pred_raw_screened, Pred_bgc_screened,
+    Selection_QC$Infinity_annotation, Background_correction_QC, Group_difference_QC,
+    group1 = "SI", group2 = "Colon")
+Backbone_robustness_QC$Feature_sets$Conservative
+```
+
 ## Organization
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all twenty-one documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all twenty-two documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.
