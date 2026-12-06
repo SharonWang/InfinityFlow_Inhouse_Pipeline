@@ -1,7 +1,7 @@
 # Run selected lines from the repository root; replace these example paths.
 # CRAN: install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
 #                         "purrr", "ggplot2", "scales", "ggridges"))
-# Bioconductor: install.packages("BiocManager"); BiocManager::install("flowCore")
+# Bioconductor: install.packages("BiocManager"); BiocManager::install(c("flowCore", "Biobase"))
 source("InfinityFlow_Inhouse_Pipeline.R")
 
 # 1. Manufacturer layout: four columns and the complete expected plate grid.
@@ -66,3 +66,17 @@ Selection_QC$Merge_manifest
 # use_marker_names = FALSE keeps physical target IDs.
 # append_clone_to_duplicates = FALSE uses well suffixes for duplicate markers.
 # show_marker = FALSE, show_values = FALSE hides final plate tile labels.
+
+# 7. Merge the QC6-selected exports. This step writes FCS files.
+FCS_data_selected <- FCS_data[Selection_QC$FCS_metadata_selected$FileID]
+Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected,
+    Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation,
+    output_dir = "results/merged_fcs", exploratory_channel = "PE-A")
+Merged_FCS$Merge_summary
+# Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
+
+# 8. Assign channels without interactive prompts; replace these channel names.
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir,
+    backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
+# EventKey is always discard; it must never be an input feature.
+backbone_specification

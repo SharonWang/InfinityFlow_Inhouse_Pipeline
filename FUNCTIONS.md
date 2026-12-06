@@ -3,8 +3,8 @@
 - Return to the [README](README.md).
 - Source `InfinityFlow_Inhouse_Pipeline.R` from the repository root; this is a collection of R functions, not an installed R package.
 - Setup and the complete workflow: [example script](scripts/example_workflow.R).
-- Required packages: `readxl`, `stringr`, `flowCore`, `dplyr`, `tidyr`, `tibble`, `purrr`, `ggplot2` (>= 3.4.0), `scales`, `ggridges`.
-- No functions save results automatically; save returned objects explicitly when needed.
+- Required packages: `readxl`, `stringr`, `flowCore`, `dplyr`, `tidyr`, `tibble`, `purrr`, `ggplot2` (>= 3.4.0), `scales`, `ggridges`, `Biobase`.
+- `merge_fcs_for_infinityflow()` writes merged FCS files to its requested output directory. Other functions return objects without saving them; save reports and metadata explicitly when needed.
 
 ```r
 source("InfinityFlow_Inhouse_Pipeline.R")
@@ -23,6 +23,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - [qc_fluorescence()](#qc-fluorescence) — QC4: fluorescence background and isotype adjustment.
 - [qc_plate_layout()](#qc-plate-layout) — QC5: plate-layout quality control.
 - [qc_antibody_selection()](#qc-antibody-selection) — QC6: final antibody selection and merge preparation.
+- [merge_fcs_for_infinityflow()](#merge-fcs-for-infinityflow) — Merge selected FCS exports and preserve cell provenance.
+- [get_backbone_specification()](#get-backbone-specification) — Create a non-interactive InfinityFlow backbone specification.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -399,6 +401,54 @@ Selection_QC$Merge_manifest
 - Use `use_marker_names = FALSE` to retain the previous physical target IDs.
 - Use `append_clone_to_duplicates = FALSE` to distinguish duplicate markers by well instead of clone.
 - `Well_annotation_named` is an audit output; retain the original annotation when reusing existing upstream QC objects.
+
+## merge-fcs-for-infinityflow
+
+- **Function:** `merge_fcs_for_infinityflow()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires flowCore, dplyr and tibble. Concatenates events by physical well, aligns channels by name and writes one new numeric FCS file per Infinity_annotation row. Orders output wells by annotation row order and source exports within each well by Group then FileID. Adds EventKey values 1 through total events, globally unique within this invocation; rejects totals above 2^24 for exact float32 storage. Input events must be finite. New FCS headers are constructed and channel descriptions are set to channel names; acquisition-specific headers are not copied. No compensation or transformation is applied. Cell metadata is returned in memory, not saved automatically. Input flowFrames are unchanged.
+- **Inputs:**
+  - `FCS_data_selected`: FileID-named list of flowCore flowFrames subset from FCS_data. Names must match FCS_metadata_selected$FileID exactly, with no missing/duplicate entries.
+  - `FCS_metadata_selected`: Nonempty data.frame from qc_antibody_selection()$FCS_metadata_selected. Required provenance/annotation columns: FileID, WellID, Group, N_Events, Infinity_target, Infinity_isotype, Type and Merged_filename. Type is always retained for group summaries. Counts must match flowFrames, target mappings must match Infinity_annotation and each well maps to one destination filename.
+  - `Infinity_annotation`: Nonempty two-column data.frame from QC6, with columns exactly Infinity_target and Infinity_isotype and unique basename-only filenames ending in .fcs as row names. Targets are unique and all isotype references must point to retained targets. Case-insensitive filename collisions are rejected before export.
+  - `output_dir`: Character scalar. Destination directory; created recursively when needed. Uses a clean FCS directory: unrelated FCS files (including in subdirectories) are rejected even with overwrite = TRUE. Non-FCS files are not removed.
+  - `exploratory_channel`: Character scalar; default "PE-A". Must exist in the common acquisition-channel set. Input channels may differ in order and are aligned by name; pre-existing EventKey is rejected.
+  - `metadata_cols`: Character vector of optional file metadata to repeat for each cell. Default: FileID, WellID, Plate, Well, Sample, Tissue, CellType, Group, Marker, Clone, Type, Isotype, Infinity_target, Infinity_isotype and Merged_filename. Required columns are always retained; requested optional columns absent from metadata are ignored.
+  - `overwrite`: Logical scalar; default FALSE. Refuse existing FCS files. TRUE regenerates expected files but still rejects unexpected FCS files.
+  - `validate_export`: Logical scalar; default TRUE. Read each exported file back and check dimensions, channels, finite values, exact EventKey and fluorescence agreement within relative float32 tolerance 1e-6 * max(1, abs(value)). FALSE skips read-back and returns NA export-validation flags.
+  - `verbose`: Logical scalar; default TRUE. Print progress, counts and destination.
+- **Outputs:**
+  - `FCS_dir`: Normalized destination path containing the merged FCS files.
+  - `Channels`: Acquisition-channel names in reference-file order followed by EventKey.
+  - `Cell_metadata`: One row per exported cell. Includes repeated requested/required metadata, numeric EventKey, CellID (Cell_<EventKey>), Source_event (one-based row in original export) and Merged_event (one-based row in merged file). EventKey and CellID are globally unique within the run.
+  - `Merge_summary`: Per-well/destination target/control IDs, source-file/group/event/channel counts, EventKey range, Export_pass and Max_absolute_difference.
+  - `Group_summary`: Distinct well counts and event totals by Group and Type.
+  - `Overall_summary`: Original/merged file counts, antibody/control counts, total events, original/merged channel counts and All_exports_pass (NA when validation is skipped).
+
+```r
+FCS_data_selected <- FCS_data[Selection_QC$FCS_metadata_selected$FileID]
+Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected, Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation, output_dir = "results/merged_fcs")
+Merged_FCS$Merge_summary
+head(Merged_FCS$Cell_metadata)
+```
+
+## get-backbone-specification
+
+- **Function:** `get_backbone_specification()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires flowCore and Biobase. Reads one representative merged FCS using transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE and min.limit = NULL. Preserves parameter names/descriptions and acquisition order; assigns requested backbone/exploratory types and marks every other channel discard, including EventKey. Assumes channel consistency across files, as enforced by merge_fcs_for_infinityflow(); this helper does not scan all files. Reads only and writes no files. Suitable for notebook and HPC sessions.
+- **Inputs:**
+  - `fcs_dir`: Character scalar. Directory containing merged .fcs files directly (not searched recursively). The first file returned by list.files() is read as the representative channel layout.
+  - `backbone_channels`: Character vector of acquisition-channel names to mark as backbone. Names must exist and be unique; cannot include exploratory_channel or EventKey.
+  - `exploratory_channel`: Character scalar; default "PE-A". Existing channel to mark as the sole exploratory channel; cannot be EventKey or a backbone channel.
+  - `verbose`: Logical scalar; default TRUE. Print the specification and channel-type counts; no interactive prompts are used.
+- **Outputs:**
+  - `return value`: A data.frame with character columns name (channel), desc (FCS parameter description, possibly NA) and type (backbone, exploratory or discard), in original channel order with reset row names. Exactly one exploratory channel is assigned.
+
+```r
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir, backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
+backbone_specification
+```
 
 ## theme-cell
 

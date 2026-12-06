@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all twelve functions and cell_qc_palettes.
+# Source this file once to load all fourteen functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -12128,4 +12128,697 @@ p_final_plate_selection <- ggplot2::ggplot(
                 heatmap_colours
         )
     ))
+}
+
+# ============================================================
+# Merge selected FCS exports and preserve cell provenance
+# ============================================================
+
+#' Merge selected FCS exports and preserve cell provenance
+#'
+#' @description Requires flowCore, dplyr and tibble. Concatenates events by physical well,
+#'   aligns channels by name and writes one new numeric FCS file per Infinity_annotation row.
+#'   Orders output wells by annotation row order and source exports within each well by Group
+#'   then FileID. Adds EventKey values 1 through total events, globally unique within this
+#'   invocation; rejects totals above 2^24 for exact float32 storage. Input events must be
+#'   finite. New FCS headers are constructed and channel descriptions are set to channel names;
+#'   acquisition-specific headers are not copied. No compensation or transformation is applied.
+#'   Cell metadata is returned in memory, not saved automatically. Input flowFrames are
+#'   unchanged.
+#' @param FCS_data_selected FileID-named list of flowCore flowFrames subset from FCS_data. Names
+#'   must match FCS_metadata_selected$FileID exactly, with no missing/duplicate entries.
+#' @param FCS_metadata_selected Nonempty data.frame from
+#'   qc_antibody_selection()$FCS_metadata_selected. Required provenance/annotation columns:
+#'   FileID, WellID, Group, Type, N_Events, Infinity_target, Infinity_isotype and Merged_filename.
+#'   Type is always retained for group summaries. Counts must match flowFrames, target mappings must
+#'   match Infinity_annotation and each well maps to one destination filename.
+#' @param Infinity_annotation Nonempty two-column data.frame from QC6, with columns exactly
+#'   Infinity_target and Infinity_isotype and unique basename-only filenames ending in .fcs as
+#'   row names. Targets are unique and all isotype references must point to retained targets.
+#'   Case-insensitive filename collisions are rejected before export.
+#' @param output_dir Character scalar. Destination directory; created recursively when needed.
+#'   Uses a clean FCS directory: unrelated FCS files (including in subdirectories) are rejected
+#'   even with overwrite = TRUE. Non-FCS files are not removed.
+#' @param exploratory_channel Character scalar; default "PE-A". Must exist in the common
+#'   acquisition-channel set. Input channels may differ in order and are aligned by name;
+#'   pre-existing EventKey is rejected.
+#' @param metadata_cols Character vector of optional file metadata to repeat for each cell.
+#'   Default: FileID, WellID, Plate, Well, Sample, Tissue, CellType, Group, Marker, Clone, Type,
+#'   Isotype, Infinity_target, Infinity_isotype and Merged_filename. Required columns are always
+#'   retained; requested optional columns absent from metadata are ignored.
+#' @param overwrite Logical scalar; default FALSE. Refuse existing FCS files. TRUE regenerates
+#'   expected files but still rejects unexpected FCS files.
+#' @param validate_export Logical scalar; default TRUE. Read each exported file back and check
+#'   dimensions, channels, finite values, exact EventKey and fluorescence agreement within
+#'   relative float32 tolerance 1e-6 * max(1, abs(value)). FALSE skips read-back and returns NA
+#'   export-validation flags.
+#' @param verbose Logical scalar; default TRUE. Print progress, counts and destination.
+#' @return A named list containing:
+#' \describe{
+#' \item{FCS_dir}{Normalized destination path containing the merged FCS files.}
+#' \item{Channels}{Acquisition-channel names in reference-file order followed by EventKey.}
+#' \item{Cell_metadata}{One row per exported cell. Includes repeated requested/required
+#'   metadata, numeric EventKey, CellID (Cell_<EventKey>), Source_event (one-based row in
+#'   original export) and Merged_event (one-based row in merged file). EventKey and CellID are
+#'   globally unique within the run.}
+#' \item{Merge_summary}{Per-well/destination target/control IDs, source-file/group/event/channel
+#'   counts, EventKey range, Export_pass and Max_absolute_difference.}
+#' \item{Group_summary}{Distinct well counts and event totals by Group and Type.}
+#' \item{Overall_summary}{Original/merged file counts, antibody/control counts, total events,
+#'   original/merged channel counts and All_exports_pass (NA when validation is skipped).}
+#' }
+#' @examples
+#' \dontrun{
+#' FCS_data_selected <- FCS_data[Selection_QC$FCS_metadata_selected$FileID]
+#' Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected, Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation, output_dir = "results/merged_fcs")
+#' Merged_FCS$Merge_summary
+#' head(Merged_FCS$Cell_metadata)
+#' }
+merge_fcs_for_infinityflow <- function(
+    FCS_data_selected,
+    FCS_metadata_selected,
+    Infinity_annotation,
+    output_dir,
+    exploratory_channel = "PE-A",
+    metadata_cols = c(
+        "FileID",
+        "WellID",
+        "Plate",
+        "Well",
+        "Sample",
+        "Tissue",
+        "CellType",
+        "Group",
+        "Marker",
+        "Clone",
+        "Type",
+        "Isotype",
+        "Infinity_target",
+        "Infinity_isotype",
+        "Merged_filename"
+    ),
+    overwrite = FALSE,
+    validate_export = TRUE,
+    verbose = TRUE
+) {
+    # Local namespaces keep this function available with a single source().
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Validate inputs
+    # --------------------------------------------------------
+    if (!requireNamespace("flowCore", quietly = TRUE)) {
+        stop("The flowCore package is required.")
+    }
+    meta <- as.data.frame(FCS_metadata_selected)
+    required_cols <- c(
+        "FileID",
+        "WellID",
+        "Group",
+        "Type",
+        "N_Events",
+        "Infinity_target",
+        "Infinity_isotype",
+        "Merged_filename"
+    )
+    stopifnot(
+        all(required_cols %in% colnames(meta)),
+        nrow(meta) > 0L,
+        !anyDuplicated(meta$FileID),
+        !anyDuplicated(names(FCS_data_selected)),
+        !anyNA(meta[, required_cols]),
+        all(is.finite(meta$N_Events)),
+        all(meta$N_Events > 0),
+        all(meta$N_Events == floor(meta$N_Events)),
+        setequal(
+            meta$FileID,
+            names(FCS_data_selected)
+        )
+    )
+    meta$FileID <- as.character(meta$FileID)
+    meta$WellID <- as.character(meta$WellID)
+    meta$Group <- as.character(meta$Group)
+    meta$Merged_filename <- as.character(meta$Merged_filename)
+    # --------------------------------------------------------
+    # 2. Validate InfinityFlow annotation
+    # --------------------------------------------------------
+    stopifnot(
+        identical(
+            colnames(Infinity_annotation),
+            c("Infinity_target", "Infinity_isotype")
+        ),
+        nrow(Infinity_annotation) > 0L,
+        !anyNA(Infinity_annotation),
+        !anyDuplicated(Infinity_annotation$Infinity_target),
+        all(
+            Infinity_annotation$Infinity_isotype %in%
+                Infinity_annotation$Infinity_target
+        )
+    )
+    merged_filenames <- rownames(Infinity_annotation)
+    stopifnot(
+        !anyDuplicated(merged_filenames),
+        # Case-only names collide on Windows and other case-insensitive filesystems.
+        !anyDuplicated(tolower(merged_filenames)),
+        all(merged_filenames == basename(merged_filenames)),
+        all(grepl("\\.fcs$", merged_filenames)),
+        setequal(
+            merged_filenames,
+            unique(meta$Merged_filename)
+        )
+    )
+    annotation_idx <- match(
+        meta$Merged_filename,
+        merged_filenames
+    )
+    stopifnot(
+        all(
+            meta$Infinity_target ==
+                Infinity_annotation$Infinity_target[annotation_idx]
+        ),
+        all(
+            meta$Infinity_isotype ==
+                Infinity_annotation$Infinity_isotype[annotation_idx]
+        )
+    )
+    # One physical well must correspond to one merged FCS.
+    Well_mapping <- unique(
+        meta[, c("WellID", "Merged_filename")]
+    )
+    stopifnot(
+        !anyDuplicated(Well_mapping$WellID),
+        !anyDuplicated(Well_mapping$Merged_filename)
+    )
+    # --------------------------------------------------------
+    # 3. Validate common acquisition channels
+    # --------------------------------------------------------
+    reference_ff <- FCS_data_selected[[meta$FileID[1]]]
+    stopifnot(
+        inherits(reference_ff, "flowFrame")
+    )
+    CHANNELS <- colnames(
+        flowCore::exprs(reference_ff)
+    )
+    stopifnot(
+        !anyNA(CHANNELS),
+        !anyDuplicated(CHANNELS),
+        exploratory_channel %in% CHANNELS,
+        !"EventKey" %in% CHANNELS
+    )
+    # --------------------------------------------------------
+    # 4. Check all original FCS objects
+    # --------------------------------------------------------
+    for (i in seq_len(nrow(meta))) {
+        file_id <- meta$FileID[i]
+        ff <- FCS_data_selected[[file_id]]
+        if (!inherits(ff, "flowFrame")) {
+            stop("Invalid flowFrame: ", file_id)
+        }
+        mat <- flowCore::exprs(ff)
+        if (nrow(mat) != meta$N_Events[i]) {
+            stop("Cell-number mismatch: ", file_id)
+        }
+        if (
+            anyDuplicated(colnames(mat)) ||
+            !setequal(colnames(mat), CHANNELS)
+        ) {
+            stop("Channel mismatch: ", file_id)
+        }
+        if (any(!is.finite(mat))) {
+            stop("Nonfinite fluorescence values: ", file_id)
+        }
+    }
+    # EventKey must remain exactly representable when
+    # stored in a standard 32-bit floating-point FCS.
+    total_events <- sum(meta$N_Events)
+    if (total_events > 2^24) {
+        stop("Too many events for exact float32 EventKey storage.")
+    }
+    # --------------------------------------------------------
+    # 5. Prepare output directory
+    # --------------------------------------------------------
+    dir.create(
+        output_dir,
+        recursive = TRUE,
+        showWarnings = FALSE
+    )
+    output_dir <- normalizePath(
+        output_dir,
+        mustWork = TRUE
+    )
+    existing_files <- list.files(
+        output_dir,
+        pattern = "\\.fcs$",
+        full.names = FALSE,
+        recursive = TRUE,
+        ignore.case = TRUE
+    )
+    unexpected_files <- setdiff(
+        existing_files,
+        merged_filenames
+    )
+    if (length(unexpected_files) > 0L) {
+        stop(
+            "Unexpected FCS files in output directory. ",
+            "Please use a clean output directory."
+        )
+    }
+    if (!overwrite && length(existing_files) > 0L) {
+        stop(
+            "FCS files already exist. ",
+            "Use overwrite = TRUE to regenerate them."
+        )
+    }
+    # --------------------------------------------------------
+    # 6. Prepare metadata columns and storage
+    # --------------------------------------------------------
+    metadata_cols <- intersect(
+        unique(c(required_cols, metadata_cols)),
+        colnames(meta)
+    )
+    Cell_metadata_list <- vector(
+        "list",
+        length(merged_filenames)
+    )
+    Merge_summary_list <- vector(
+        "list",
+        length(merged_filenames)
+    )
+    event_offset <- 0
+    # --------------------------------------------------------
+    # 7. Merge FCS files by physical well
+    # --------------------------------------------------------
+    for (i in seq_along(merged_filenames)) {
+        merged_filename <- merged_filenames[i]
+        well_meta <- meta[
+            meta$Merged_filename == merged_filename,
+            ,
+            drop = FALSE
+        ]
+        well_meta <- well_meta[
+            order(well_meta$Group, well_meta$FileID),
+            ,
+            drop = FALSE
+        ]
+        well_id <- unique(well_meta$WellID)
+        stopifnot(
+            length(well_id) == 1L,
+            nrow(well_meta) > 0L
+        )
+        # ----------------------------------------------------
+        # 7.1. Extract original expression matrices
+        #
+        # Align all channels by name before merging.
+        # ----------------------------------------------------
+        matrices <- lapply(
+            well_meta$FileID,
+            function(file_id) {
+                mat <- flowCore::exprs(
+                    FCS_data_selected[[file_id]]
+                )
+                mat <- mat[
+                    ,
+                    CHANNELS,
+                    drop = FALSE
+                ]
+                rownames(mat) <- NULL
+                mat
+            }
+        )
+        # Concatenate cells, not channels.
+        merged_mat <- do.call(
+            rbind,
+            matrices
+        )
+        rownames(merged_mat) <- NULL
+        n_events <- nrow(merged_mat)
+        stopifnot(
+            n_events == sum(well_meta$N_Events)
+        )
+        # ----------------------------------------------------
+        # 7.2. Generate unique global event identifiers
+        # ----------------------------------------------------
+        EventKey <- event_offset + seq_len(n_events)
+        merged_mat <- cbind(
+            merged_mat,
+            EventKey = EventKey
+        )
+        # ----------------------------------------------------
+        # 7.3. Generate cell-level metadata
+        # ----------------------------------------------------
+        source_idx <- rep(
+            seq_len(nrow(well_meta)),
+            times = well_meta$N_Events
+        )
+        cell_meta <- well_meta[
+            source_idx,
+            metadata_cols,
+            drop = FALSE
+        ]
+        cell_meta$EventKey <- EventKey
+        cell_meta$CellID <- paste0(
+            "Cell_",
+            EventKey
+        )
+        # Row number within the original FCS export.
+        cell_meta$Source_event <- sequence(
+            well_meta$N_Events
+        )
+        # Row number within the merged FCS file.
+        cell_meta$Merged_event <- seq_len(
+            n_events
+        )
+        rownames(cell_meta) <- NULL
+        cell_meta <- cell_meta %>%
+            dplyr::relocate(
+                EventKey,
+                CellID,
+                FileID,
+                WellID,
+                Source_event,
+                Merged_event
+            )
+        stopifnot(
+            nrow(cell_meta) == nrow(merged_mat),
+            all(
+                cell_meta$EventKey ==
+                    merged_mat[, "EventKey"]
+            )
+        )
+        # ----------------------------------------------------
+        # 7.4. Create a new flowFrame
+        #
+        # Retain acquisition-channel names.
+        # Use consistent channel descriptions across wells.
+        # Do not copy acquisition-specific FCS headers.
+        # ----------------------------------------------------
+        merged_ff <- flowCore::flowFrame(
+            exprs = merged_mat
+        )
+        merged_ff@parameters$desc <-
+            colnames(merged_mat)
+        # ----------------------------------------------------
+        # 7.5. Export merged FCS
+        # ----------------------------------------------------
+        output_file <- file.path(
+            output_dir,
+            merged_filename
+        )
+        flowCore::write.FCS(
+            merged_ff,
+            filename = output_file,
+            what = "numeric"
+        )
+        # ----------------------------------------------------
+        # 7.6. Read exported FCS back for validation
+        # ----------------------------------------------------
+        export_pass <- NA
+        max_absolute_difference <- NA_real_
+        if (validate_export) {
+            check_ff <- flowCore::read.FCS(
+                filename = output_file,
+                transformation = FALSE,
+                truncate_max_range = FALSE,
+                alter.names = FALSE,
+                ignore.text.offset = FALSE,
+                min.limit = NULL
+            )
+            check_mat <- flowCore::exprs(
+                check_ff
+            )
+            stopifnot(
+                identical(
+                    dim(check_mat),
+                    dim(merged_mat)
+                ),
+                identical(
+                    unname(colnames(check_mat)),
+                    unname(colnames(merged_mat))
+                ),
+                all(is.finite(check_mat))
+            )
+            # Event identifiers must be preserved exactly.
+            stopifnot(
+                all(
+                    check_mat[, "EventKey"] ==
+                        EventKey
+                )
+            )
+            # Allow only small float32 rounding differences.
+            difference <- abs(
+                check_mat - merged_mat
+            )
+            max_absolute_difference <- max(
+                difference
+            )
+            export_pass <- all(
+                difference <=
+                    1e-6 * pmax(1, abs(merged_mat))
+            )
+            if (!export_pass) {
+                stop(
+                    "Fluorescence export validation failed: ",
+                    merged_filename
+                )
+            }
+        }
+        # ----------------------------------------------------
+        # 7.7. Store metadata and merging summary
+        # ----------------------------------------------------
+        Cell_metadata_list[[i]] <- cell_meta
+        Merge_summary_list[[i]] <- tibble::tibble(
+            WellID = well_id,
+            Merged_filename = merged_filename,
+            Infinity_target =
+                Infinity_annotation$Infinity_target[i],
+            Infinity_isotype =
+                Infinity_annotation$Infinity_isotype[i],
+            N_Original_FCS = nrow(well_meta),
+            N_Groups = dplyr::n_distinct(well_meta$Group),
+            N_Events = n_events,
+            N_Channels = ncol(merged_mat),
+            EventKey_min = min(EventKey),
+            EventKey_max = max(EventKey),
+            Export_pass = export_pass,
+            Max_absolute_difference =
+                max_absolute_difference
+        )
+        event_offset <- event_offset + n_events
+        if (
+            verbose &&
+            (
+                i == 1L ||
+                i %% 20L == 0L ||
+                i == length(merged_filenames)
+            )
+        ) {
+            message(
+                "[", i, "/", length(merged_filenames), "] ",
+                merged_filename,
+                " | ",
+                Infinity_annotation$Infinity_target[i],
+                " | ",
+                n_events,
+                " cells"
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 8. Combine final metadata and merging summary
+    # --------------------------------------------------------
+    Cell_metadata <- dplyr::bind_rows(
+        Cell_metadata_list
+    )
+    Merge_summary <- dplyr::bind_rows(
+        Merge_summary_list
+    )
+    # --------------------------------------------------------
+    # 9. Final consistency checks
+    # --------------------------------------------------------
+    exported_files <- list.files(
+        output_dir,
+        pattern = "\\.fcs$",
+        recursive = TRUE,
+        ignore.case = TRUE
+    )
+    stopifnot(
+        nrow(Cell_metadata) == total_events,
+        !anyDuplicated(Cell_metadata$EventKey),
+        !anyDuplicated(Cell_metadata$CellID),
+        identical(
+            as.numeric(Cell_metadata$EventKey),
+            as.numeric(seq_len(total_events))
+        ),
+        nrow(Merge_summary) == nrow(Infinity_annotation),
+        sum(Merge_summary$N_Events) == total_events,
+        setequal(
+            exported_files,
+            merged_filenames
+        )
+    )
+    if (validate_export) {
+        stopifnot(all(Merge_summary$Export_pass))
+    }
+    # Confirm cell numbers for each original FCS export.
+    observed_counts <- Cell_metadata %>%
+        dplyr::count(FileID, name = "N_Merged_events")
+    count_validation <- meta %>%
+        dplyr::select(FileID, N_Events) %>%
+        dplyr::left_join(
+            observed_counts,
+            by = "FileID"
+        )
+    stopifnot(
+        !anyNA(count_validation$N_Merged_events),
+        all(
+            count_validation$N_Events ==
+                count_validation$N_Merged_events
+        )
+    )
+    # --------------------------------------------------------
+    # 10. Summarize merged data
+    # --------------------------------------------------------
+    Group_summary <- Cell_metadata %>%
+        dplyr::group_by(Group, Type) %>%
+        dplyr::summarise(
+            N_Wells = dplyr::n_distinct(WellID),
+            N_Events = dplyr::n(),
+            .groups = "drop"
+        )
+    Overall_summary <- tibble::tibble(
+        N_Original_FCS = nrow(meta),
+        N_Merged_FCS = length(merged_filenames),
+        N_Antibodies = sum(
+            Infinity_annotation$Infinity_target !=
+                Infinity_annotation$Infinity_isotype
+        ),
+        N_Isotypes = sum(
+            Infinity_annotation$Infinity_target ==
+                Infinity_annotation$Infinity_isotype
+        ),
+        N_Events = total_events,
+        N_Original_channels = length(CHANNELS),
+        N_Merged_channels = length(CHANNELS) + 1L,
+        All_exports_pass = if (validate_export) {
+            all(Merge_summary$Export_pass)
+        } else {
+            NA
+        }
+    )
+    # --------------------------------------------------------
+    # 11. Print final summary
+    # --------------------------------------------------------
+    if (verbose) {
+        cat("\n")
+        cat("========================================\n")
+        cat("InfinityFlow FCS merging completed\n")
+        cat("========================================\n")
+        print(
+            t(as.data.frame(Overall_summary)),
+            quote = FALSE
+        )
+        cat("\nCell numbers by group:\n")
+        print(
+            as.data.frame(Group_summary),
+            row.names = FALSE
+        )
+        cat("\nOutput directory:\n")
+        cat(output_dir, "\n")
+        cat("========================================\n")
+    }
+    # --------------------------------------------------------
+    # 12. Return essential outputs
+    # --------------------------------------------------------
+    return(list(
+        FCS_dir = output_dir,
+        Channels = c(
+            CHANNELS,
+            "EventKey"
+        ),
+        Cell_metadata = Cell_metadata,
+        Merge_summary = Merge_summary,
+        Group_summary = Group_summary,
+        Overall_summary = Overall_summary
+    ))
+}
+
+
+# ============================================================
+# Create a non-interactive InfinityFlow backbone specification
+# ============================================================
+
+#' Create a non-interactive InfinityFlow backbone specification
+#'
+#' @description Requires flowCore and Biobase. Reads one representative merged FCS using
+#'   transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE and min.limit =
+#'   NULL. Preserves parameter names/descriptions and acquisition order; assigns requested
+#'   backbone/exploratory types and marks every other channel discard, including EventKey.
+#'   Assumes channel consistency across files, as enforced by merge_fcs_for_infinityflow(); this
+#'   helper does not scan all files. Reads only and writes no files. Suitable for notebook and
+#'   HPC sessions.
+#' @param fcs_dir Character scalar. Directory containing merged .fcs files directly (not
+#'   searched recursively). The first file returned by list.files() is read as the
+#'   representative channel layout.
+#' @param backbone_channels Character vector of acquisition-channel names to mark as backbone.
+#'   Names must exist and be unique; cannot include exploratory_channel or EventKey.
+#' @param exploratory_channel Character scalar; default "PE-A". Existing channel to mark as the
+#'   sole exploratory channel; cannot be EventKey or a backbone channel.
+#' @param verbose Logical scalar; default TRUE. Print the specification and channel-type counts;
+#'   no interactive prompts are used.
+#' @return A data.frame with character columns name (channel), desc (FCS parameter description,
+#'   possibly NA) and type (backbone, exploratory or discard), in original channel order with
+#'   reset row names. Exactly one exploratory channel is assigned.
+#' @examples
+#' \dontrun{
+#' backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir, backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
+#' backbone_specification
+#' }
+get_backbone_specification <- function(
+    fcs_dir,
+    backbone_channels,
+    exploratory_channel = "PE-A",
+    verbose = TRUE
+) {
+    if (!requireNamespace("flowCore", quietly = TRUE)) stop("The flowCore package is required.")
+    if (!requireNamespace("Biobase", quietly = TRUE)) stop("The Biobase package is required.")
+    fcs_files <- list.files(fcs_dir, pattern = "\\.fcs$", full.names = TRUE)
+    if (!length(fcs_files)) stop("No FCS files found in: ", fcs_dir)
+    # Read only the first representative merged file, without transformation.
+    ff <- flowCore::read.FCS(
+        filename = fcs_files[1], transformation = FALSE,
+        truncate_max_range = FALSE, alter.names = FALSE, min.limit = NULL
+    )
+    backbone_specification <- Biobase::pData(flowCore::parameters(ff))[
+        , c("name", "desc"), drop = FALSE
+    ]
+    backbone_specification$name <- as.character(backbone_specification$name)
+    backbone_specification$desc <- as.character(backbone_specification$desc)
+    missing_channels <- setdiff(c(backbone_channels, exploratory_channel), backbone_specification$name)
+    if (length(missing_channels)) stop("Missing channels: ", paste(missing_channels, collapse = ", "))
+    stopifnot(
+        length(exploratory_channel) == 1L,
+        !anyDuplicated(backbone_channels),
+        !anyDuplicated(backbone_specification$name),
+        !exploratory_channel %in% backbone_channels,
+        !"EventKey" %in% backbone_channels,
+        exploratory_channel != "EventKey"
+    )
+    backbone_specification$type <- "discard"
+    backbone_specification$type[backbone_specification$name %in% backbone_channels] <- "backbone"
+    backbone_specification$type[backbone_specification$name == exploratory_channel] <- "exploratory"
+    rownames(backbone_specification) <- NULL
+    stopifnot(
+        sum(backbone_specification$type == "exploratory") == 1L,
+        sum(backbone_specification$type == "backbone") == length(backbone_channels)
+    )
+    if (verbose) {
+        cat("InfinityFlow backbone specification\n")
+        cat("========================================\n")
+        print(backbone_specification, row.names = FALSE)
+        cat("\nChannel summary:\n")
+        print(table(backbone_specification$type))
+    }
+    backbone_specification
 }

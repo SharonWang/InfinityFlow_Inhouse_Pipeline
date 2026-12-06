@@ -1,0 +1,72 @@
+# Export a genuine QC6 selection, then verify provenance and backbone assignment.
+test_merge_backbone <- function(selection, frames) {
+    stopifnot(is.function(merge_fcs_for_infinityflow), is.function(get_backbone_specification))
+    work <- tempfile("merge_test_", tmpdir = tempdir())
+    dir.create(work)
+    on.exit(unlink(work, recursive = TRUE), add = TRUE)
+    selected_metadata <- selection$FCS_metadata_selected
+    selected_frames <- frames[selected_metadata$FileID]
+    # Input order can differ: merging aligns acquisition channels by their names.
+    last <- length(selected_frames)
+    mat <- flowCore::exprs(selected_frames[[last]])
+    selected_frames[[last]] <- flowCore::flowFrame(mat[, rev(colnames(mat)), drop = FALSE])
+    output <- file.path(work, "merged")
+    merged <- merge_fcs_for_infinityflow(selected_frames, selected_metadata,
+        selection$Infinity_annotation, output, verbose = FALSE)
+    stopifnot(nrow(merged$Cell_metadata) == 220L,
+        identical(as.numeric(merged$Cell_metadata$EventKey), as.numeric(1:220)),
+        all(merged$Merge_summary$Export_pass), merged$Overall_summary$All_exports_pass,
+        setequal(list.files(output), rownames(selection$Infinity_annotation)),
+        all(merged$Channels == c("PE-A", "FITC-A", "APC-A", "EventKey")))
+    for (filename in rownames(selection$Infinity_annotation)) {
+        exported <- flowCore::exprs(flowCore::read.FCS(file.path(output, filename),
+            transformation = FALSE, truncate_max_range = FALSE, alter.names = FALSE, min.limit = NULL))
+        cells <- merged$Cell_metadata[merged$Cell_metadata$Merged_filename == filename, ]
+        stopifnot(identical(as.numeric(exported[, "EventKey"]), as.numeric(cells$EventKey)),
+            identical(as.numeric(cells$Merged_event), as.numeric(seq_len(nrow(exported)))))
+        for (i in seq_len(nrow(cells))) {
+            expected <- flowCore::exprs(selected_frames[[cells$FileID[i]]])[
+                cells$Source_event[i], c("PE-A", "FITC-A", "APC-A")]
+            stopifnot(isTRUE(all.equal(unname(exported[i, names(expected)]),
+                unname(expected), tolerance = 1e-6)))
+        }
+    }
+    spec <- get_backbone_specification(output, c("FITC-A", "APC-A"), verbose = FALSE)
+    stopifnot(identical(names(spec), c("name", "desc", "type")),
+        sum(spec$type == "backbone") == 2L, sum(spec$type == "exploratory") == 1L,
+        spec$type[spec$name == "EventKey"] == "discard",
+        all(as.character(spec$desc) == spec$name),
+        inherits(try(get_backbone_specification(output, "Missing", verbose = FALSE), silent = TRUE), "try-error"),
+        inherits(try(get_backbone_specification(output, "EventKey", verbose = FALSE), silent = TRUE), "try-error"),
+        inherits(try(get_backbone_specification(output, "PE-A", verbose = FALSE), silent = TRUE), "try-error"),
+        inherits(try(get_backbone_specification(work, "FITC-A", verbose = FALSE), silent = TRUE), "try-error"))
+    before <- tools::md5sum(list.files(output, full.names = TRUE))
+    stopifnot(inherits(try(merge_fcs_for_infinityflow(selected_frames, selected_metadata,
+        selection$Infinity_annotation, output, verbose = FALSE), silent = TRUE), "try-error"),
+        identical(before, tools::md5sum(list.files(output, full.names = TRUE))))
+    rerun <- merge_fcs_for_infinityflow(selected_frames, selected_metadata,
+        selection$Infinity_annotation, output, overwrite = TRUE, verbose = FALSE)
+    stopifnot(all(rerun$Merge_summary$Export_pass))
+    # Required provenance and Type survive even when optional metadata is omitted.
+    minimal <- merge_fcs_for_infinityflow(selected_frames, selected_metadata,
+        selection$Infinity_annotation, file.path(work, "minimal"),
+        metadata_cols = character(), validate_export = FALSE, verbose = FALSE)
+    stopifnot("Type" %in% names(minimal$Cell_metadata),
+        is.na(minimal$Overall_summary$All_exports_pass),
+        all(is.na(minimal$Merge_summary$Export_pass)))
+    # Distinct annotation strings must not point to the same Windows filename.
+    colliding_annotation <- selection$Infinity_annotation
+    rownames(colliding_annotation) <- c("a.fcs", "A.fcs")
+    colliding_metadata <- selected_metadata
+    colliding_metadata$Merged_filename <- c("a.fcs", "A.fcs")[
+        match(selected_metadata$Merged_filename, rownames(selection$Infinity_annotation))]
+    stopifnot(inherits(try(merge_fcs_for_infinityflow(selected_frames, colliding_metadata,
+        colliding_annotation, file.path(work, "collision"), verbose = FALSE), silent = TRUE), "try-error"),
+        !dir.exists(file.path(work, "collision")))
+    corrupted <- selected_frames
+    corrupted[[1]] <- NULL
+    stopifnot(inherits(try(merge_fcs_for_infinityflow(corrupted, selected_metadata,
+        selection$Infinity_annotation, file.path(work, "bad"), verbose = FALSE), silent = TRUE), "try-error"),
+        !dir.exists(file.path(work, "bad")))
+    cat("PASS: selected FCS merging, EventKey/source provenance, export roundtrip, overwrite protection and backbone types\n")
+}

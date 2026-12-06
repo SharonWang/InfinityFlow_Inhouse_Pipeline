@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes twelve functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes fourteen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -19,7 +19,7 @@ install.packages(c("readxl", "stringr", "dplyr", "tidyr", "tibble",
                    "purrr", "ggplot2", "scales", "ggridges"))
 # flowCore is distributed through Bioconductor:
 if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
-BiocManager::install("flowCore")
+BiocManager::install(c("flowCore", "Biobase"))
 source("InfinityFlow_Inhouse_Pipeline.R")
 ```
 
@@ -43,6 +43,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_fluorescence(Cell_QC, Isotype_QC, FCS_data)` — QC4: fluorescence background and isotype adjustment; see the [function guide](FUNCTIONS.md#qc-fluorescence) for inputs, reports and plots.
 - `qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)` — QC5: returns plate maps, spatial QC tables and preliminary eligibility.
 - `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, biological target names, original-to-final mappings, required controls, InfinityFlow annotations and a merge manifest.
+- `merge_fcs_for_infinityflow(...)` — writes selected per-well merged FCS files with global EventKey and returns cell-level provenance and export validation reports.
+- `get_backbone_specification(fcs_dir, backbone_channels)` — returns non-interactive backbone/exploratory/discard channel assignments for notebook or HPC use.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -83,6 +85,20 @@ Selection_QC$Target_name_mapping
 Selection_QC$Infinity_annotation
 Selection_QC$Merge_manifest
 # No FCS files are merged or written by QC6.
+
+# 7. Merge the QC6-selected exports. This step writes FCS files.
+FCS_data_selected <- FCS_data[Selection_QC$FCS_metadata_selected$FileID]
+Merged_FCS <- merge_fcs_for_infinityflow(FCS_data_selected,
+    Selection_QC$FCS_metadata_selected, Selection_QC$Infinity_annotation,
+    output_dir = "results/merged_fcs", exploratory_channel = "PE-A")
+Merged_FCS$Merge_summary
+# Save Merged_FCS$Cell_metadata explicitly if needed for downstream provenance.
+
+# 8. Assign channels without interactive prompts; replace these channel names.
+backbone_specification <- get_backbone_specification(Merged_FCS$FCS_dir,
+    backbone_channels = c("FITC-A", "APC-A"), exploratory_channel = "PE-A")
+# EventKey is always discard; it must never be an input feature.
+backbone_specification
 ```
 
 - [Individual function calls and output details](FUNCTIONS.md).
@@ -103,7 +119,7 @@ Selection_QC$Merge_manifest
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all twelve documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all fourteen documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

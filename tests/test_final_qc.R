@@ -121,4 +121,5 @@ test_final_qc <- function(counts, missing, isotypes, fluorescence, annotation, m
         for (p in result$plots) if (!is.null(p)) suppressWarnings(ggplot2::ggplot_build(p))
     }
     cat("PASS: QC5 plate maps, QC6 selection/thresholds/exclusions, shared controls, manifests and plots\n")
+    invisible(selection)
 }

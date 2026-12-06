@@ -122,6 +122,7 @@ test_extended_qc <- function() {
         absent_isotypes, absent_signal, single_signal, three_signal)) {
         for (p in result$plots) if (!is.null(p)) suppressWarnings(ggplot2::ggplot_build(p))
     }
-    test_final_qc(counts, missing, relaxed, pooled, annotation, metadata)
+    selection <- test_final_qc(counts, missing, relaxed, pooled, annotation, metadata)
+    test_merge_backbone(selection, frames)
     cat("PASS: QC2 coverage, QC3 isotype thresholds, QC4 pooled/metadata medians, correlations, adjustment, and plots\n")
 }
