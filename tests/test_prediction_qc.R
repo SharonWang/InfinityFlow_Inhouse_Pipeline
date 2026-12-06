@@ -107,5 +107,6 @@ test_prediction_qc <- function() {
         for (p in result$plots) if (!is.null(p)) suppressWarnings(ggplot2::ggplot_build(p))
     }
     suppressWarnings(ggplot2::ggplot_build(scatter))
+    test_background_qc(recovered, xp, scaled, pred, ann)
     cat("PASS: post-InfinityFlow identity/recovery, held-out metrics/AUC, missing groups and target plots\n")
 }

@@ -29,6 +29,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
   - [qc_cell_recovery()](#qc-cell-recovery) — Post-InfinityFlow QC1: cell recovery and identity.
   - [qc_prediction_accuracy()](#qc-prediction-accuracy) — Post-InfinityFlow QC2: held-out prediction accuracy.
   - [plot_prediction_targets()](#plot-prediction-targets) — Plot prediction accuracy for selected targets.
+  - [qc_background_correction()](#qc-background-correction) — Post-InfinityFlow QC3: isotype background-correction diagnostics.
+  - [plot_background_targets()](#plot-background-targets) — Plot individual antibody background correction.
 - [theme_cell()](#theme-cell) — reusable plotting theme.
 - [Saved palettes](#saved-palettes).
 
@@ -567,6 +569,78 @@ p <- plot_prediction_targets(Prediction_accuracy_QC, targets = c("CD3"), point_s
 print(p)
 ```
 
+## qc-background-correction
+
+- **Function:** `qc_background_correction()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble and ggplot2. Checks input/raw-prediction identity and optional corrected-prediction identity, then summarizes antibody staining from original well-specific measured cells and correction effects across all predicted cells. Returns pooled (All) and expected-group summaries; All is reserved. Measured staining separation AUC is a rank-based antibody-versus-control comparison, not held-out prediction AUC. Raw/corrected correlations and SD retention are descriptive diagnostics, not significance tests. Optional formula validation uses a globally fitted antibody/isotype regression per target, not separate group fits; it does not perform or replace background correction. Reads/writes no files and leaves matrices unchanged.
+- **Inputs:**
+  - `Cell_recovery_QC`: List from qc_cell_recovery() for the same model run. Supplies aligned Input_metadata, Predicted_metadata, pred_idx and group/event settings.
+  - `Prediction_accuracy_QC`: List from qc_prediction_accuracy() for the same prediction matrices and annotation. Prediction_QC supplies held-out isotype metrics joined by control filename and group.
+  - `xp`: Original input matrix in recovery-QC input order, with unchanged event identifier and raw measured exploratory_channel. Raw measured staining is summarized after asinh(x / cofactor).
+  - `Pred_raw`: Uncorrected prediction matrix in recovery-QC prediction order. Must include the unchanged event identifier and every annotated merged-filename target column.
+  - `Pred_bgc`: Background-corrected prediction matrix with the same rows and all annotated filename columns. Event identifier is checked when present. Without it, caller must preserve row order; optional correction-formula validation provides an additional value consistency check.
+  - `Infinity_annotation`: Nonempty data.frame with Infinity_target, Infinity_isotype and unique merged filenames as row names. Targets are unique; references must resolve to self-referencing isotype controls. At least one antibody is required.
+  - `exploratory_channel`: Character scalar; default "PE-A". Raw measured exploratory channel in xp.
+  - `cofactor`: Positive numeric scalar; default 150. Applies only to measured staining summaries using asinh(raw PE / cofactor), not to prediction-matrix values.
+  - `min_measured_cells`: Integer scalar at least 3; default 20. Minimum finite measured antibody and matched-isotype cells per group for measured staining support, quantile and separation AUC.
+  - `min_predicted_cells`: Integer scalar at least 3; default 20. Minimum jointly finite raw-antibody, raw-isotype and corrected-antibody predictions for association assessment.
+  - `raw_cor_cutoff`: Numeric scalar from 0 to 1; default 0.7. Absolute raw Spearman association at or above this threshold is flagged high.
+  - `bgc_cor_cutoff`: Numeric scalar from 0 to 1; default 0.3. Absolute corrected Spearman association at or above this threshold is flagged residual.
+  - `signal_cutoff`: Numeric scalar; default 0. Measured antibody-minus-isotype median difference on the arcsinh scale must exceed this value for above-isotype staining.
+  - `isotype_quantile`: Numeric scalar strictly between 0 and 1; default 0.95. Matched measured-isotype quantile used for fraction-above-control summaries; output column names retain the suffix 95 even when this parameter changes.
+  - `sd_retained_cutoff`: Nonnegative numeric scalar; default 0.2. Corrected/raw prediction SD ratio below this threshold is flagged strong variance reduction.
+  - `validate_correction`: Logical scalar; default TRUE. Fit raw antibody on matched raw isotype across all predicted cells, then check corrected values against (antibody - slope * isotype - intercept) / sqrt(slope^2 + 1). Mismatches stop execution. Unverifiable fits produce a warning and NA status.
+  - `validation_tolerance`: Positive numeric scalar; default 1e-6. Permitted absolute correction error is this value times max(1, abs(expected corrected value)); finite-value patterns must also agree.
+  - `colours`: NULL (default) inherits recovery-QC group colors; otherwise a named vector covering all expected groups.
+  - `verbose`: Logical scalar; default TRUE. Print correction validation, staining/background summaries and outcome counts.
+- **Outputs:**
+  - `Background_QC`: Per-antibody pooled/group diagnostics: matched control, jointly finite predicted counts, raw/corrected Pearson and Spearman, absolute-correlation reduction, medians, SD retention, measured staining, joined isotype prediction QC, correction-fit status and descriptive background/staining flags.
+  - `Background_summary`: By-group assessable/high/residual/reduced association counts, median correlations/reduction, SD retention and variance-reduction counts.
+  - `Measured_staining_QC`: Per-antibody pooled/group finite measured counts, arcsinh medians/difference, control quantile, Fraction_above_isotype95, Staining_AUC and measured-support/status flags.
+  - `Staining_summary`: Group staining support, above/below-control counts, median signal/fraction/AUC and potentially background-dominated counts.
+  - `Isotype_prediction_QC`: Held-out isotype support, correlations, predictive R2 and status from prediction-accuracy QC, keyed by control filename and group.
+  - `Isotype_summary`: Per-control/group associated-antibody counts, held-out control QC, median raw/corrected associations and staining counts.
+  - `Correction_validation`: Per-antibody global regression intercept/slope, maximum correction error and validation pass (NA if disabled or not estimable). A FALSE status stops execution when validation is enabled.
+  - `QC_status_summary`: Antibody counts by group and Background_status.
+  - `Staining_status_summary`: Antibody counts by group and Staining_background_flag.
+  - `Target_QC_wide`: Expected-group-specific diagnostic and staining columns, one row per antibody.
+  - `High_background_antibodies`: Pooled/group rows meeting the raw association threshold.
+  - `Residual_background_antibodies`: Pooled/group rows meeting the corrected residual-association threshold.
+  - `Potential_background_dominated`: Rows combining weak measured staining and high raw background association.
+  - `Strong_variance_reduction`: Rows below the configured corrected/raw SD-retention threshold.
+  - `plots`: Named ggplot list: Background_correction, Correlation_comparison, Measured_staining, Staining_separation, Variance_retained, Signal_vs_background and Isotype_background. Plots requiring supported finite data are NULL when no eligible rows are available.
+  - `Settings`: Expected groups, measured channel/cofactor, support and association/staining/variance thresholds, correction-validation settings, BGC_eventkey_checked and resolved colors.
+
+```r
+Background_correction_QC <- qc_background_correction(Cell_recovery_QC, Prediction_accuracy_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation)
+Background_correction_QC$Correction_validation
+Background_correction_QC$Background_summary
+```
+
+## plot-background-targets
+
+- **Function:** `plot_background_targets()`
+- **Source:** [InfinityFlow_Inhouse_Pipeline.R](InfinityFlow_Inhouse_Pipeline.R).
+- **Behavior:** Requires dplyr, tidyr, tibble and ggplot2, plus theme_cell(). Plots predicted matched-isotype values against raw antibody predictions and corrected residuals. Checks corrected event identity when available and filters jointly finite raw-antibody, corrected-antibody and isotype values before creating both states. The same finite cells are shown before and after correction, with target/correction rows faceted by group columns. Spearman labels are taken from the complete QC result, not recomputed on the displayed subsample. Returns a plot; does not save files or modify prediction matrices.
+- **Inputs:**
+  - `Background_correction_QC`: List from qc_background_correction(), containing Background_QC and Settings with expected groups and colors.
+  - `Cell_recovery_QC`: Matching recovery-QC list supplying Predicted_metadata and event-column settings.
+  - `Pred_raw`: Uncorrected prediction matrix with rows aligned to recovery metadata, unchanged event identifiers, and selected antibody/control filename columns.
+  - `Pred_bgc`: Corrected prediction matrix with the same rows and selected antibody filename columns. Use the same aligned matrix assessed by qc_background_correction().
+  - `targets`: Nonempty character vector of antibody Target names from Background_QC (not filenames or self-referencing control names), in desired facet order. Unknown targets cause an error.
+  - `max_cells_per_group`: Positive integer scalar; default 2000. Maximum displayed predicted cells per group. The same sampled row indices are reused for every selected antibody and before/after state.
+  - `point_size`: Positive numeric scalar; default 0.8. Scatter-point size.
+  - `point_alpha`: Numeric scalar from 0 to 1; default 0.4. Scatter-point transparency.
+  - `seed`: Integer scalar; default 1234. Passed to set.seed() before group sampling. The function changes the session RNG state; fixed inputs and seed reproduce sampled points.
+- **Outputs:**
+  - `return value`: A ggplot object with sampled before/after target panels, group colors and full-data Spearman labels. The plot data contains Target, Group, Isotype, Correction and Expression.
+
+```r
+p <- plot_background_targets(Background_correction_QC, Cell_recovery_QC, Pred_raw, Pred_bgc, targets = c("CD3"), max_cells_per_group = 2000L)
+print(p)
+```
+
 ## theme-cell
 
 - **Function:** `theme_cell(base_size = 14)`
@@ -595,6 +669,7 @@ ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) +
 - QC5 palettes: `plate_type`, `plate_status`, `plate_coverage`; sequential gradient: `plate_heatmap`.
 - QC6 palettes: `selection_status`, `selection_cutoff`, `selection_steps`, `marker_selection`.
 - Post-InfinityFlow palettes: `prediction_status` and `prediction_accents`; group colors are generated/inherited and returned in Settings.
+- Post-InfinityFlow background colors: `background_before_after` and `background_accents`.
 - Vectors preserve the supplied category order.
 - These preserve the supplied colors; QC plots use the same values internally.
 - Biological group colors default to `grDevices::hcl.colors(..., "Dark 3")`; override with `colours` and retrieve the resolved palette from `Cell_QC$Settings$colours`.

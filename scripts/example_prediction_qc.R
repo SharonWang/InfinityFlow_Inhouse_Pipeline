@@ -1,5 +1,5 @@
 # Run after your InfinityFlow analysis has produced these aligned objects:
-# xp, pe, train_set, sampling_preds, Pred_raw, xp_scaled, and optionally Pred_bgc.
+# xp, pe, train_set, sampling_preds, Pred_raw, xp_scaled, and Pred_bgc for background-correction QC.
 # This example does not fit or execute the InfinityFlow model.
 source("InfinityFlow_Inhouse_Pipeline.R")
 
@@ -23,3 +23,15 @@ p <- plot_prediction_targets(Prediction_accuracy_QC, targets_to_plot)
 print(p)
 # Optional AUC thresholds are transformed-scale values named by merged filenames:
 # positivity_thresholds = c("PlateA_A01.fcs" = 0.5)
+
+# Post-InfinityFlow QC3 uses existing corrected predictions; it does not compute them.
+# Pred_bgc must come from the same model run and preserve the prediction row order.
+Background_correction_QC <- qc_background_correction(Cell_recovery_QC,
+    Prediction_accuracy_QC, xp, Pred_raw, Pred_bgc,
+    Infinity_annotation = Selection_QC$Infinity_annotation)
+Background_correction_QC$Correction_validation
+Background_correction_QC$Background_summary
+Background_correction_QC$Measured_staining_QC
+background_targets <- head(unique(Background_correction_QC$Background_QC$Target), 3)
+print(plot_background_targets(Background_correction_QC, Cell_recovery_QC,
+    Pred_raw, Pred_bgc, targets = background_targets))

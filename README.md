@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes seventeen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes nineteen functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
 
 ## Function guide
 
@@ -48,6 +48,8 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - `qc_cell_recovery(...)` — post-InfinityFlow QC1: validates cell identity, train/test separation, recovery and group composition.
 - `qc_prediction_accuracy(...)` — post-InfinityFlow QC2: scores original-well held-out predictions with correlation, predictive R2, errors, SD ratios and optional AUC.
 - `plot_prediction_targets(Prediction_accuracy_QC, targets)` — plots chosen biological targets with group-specific held-out accuracy statistics.
+- `qc_background_correction(...)` — post-InfinityFlow QC3: checks the correction formula, measured staining, residual isotype association and retained variance.
+- `plot_background_targets(...)` — plots selected antibodies before/after correction using matched sampled cells and full-data correlation labels.
 - `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
 
 ## Quick usage
@@ -143,11 +145,22 @@ Prediction_accuracy_QC <- qc_prediction_accuracy(Cell_recovery_QC, Pred_raw,
 print(plot_prediction_targets(Prediction_accuracy_QC, targets = c("CD3")))
 ```
 
+- Background QC compares raw measured staining on an arcsinh scale with matched controls; predicted association metrics use the supplied model scale.
+- With `validate_correction = TRUE`, corrected values must match the per-antibody global regression formula; mismatches stop the QC function.
+- The target visualization resets the RNG seed for reproducible group sampling and uses the same cells across targets and correction states.
+
+```r
+Background_correction_QC <- qc_background_correction(Cell_recovery_QC,
+    Prediction_accuracy_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation)
+print(plot_background_targets(Background_correction_QC, Cell_recovery_QC,
+    Pred_raw, Pred_bgc, targets = c("CD3")))
+```
+
 ## Organization
 
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
-- `InfinityFlow_Inhouse_Pipeline.R`: all seventeen documented functions and saved palettes, organized into sections.
+- `InfinityFlow_Inhouse_Pipeline.R`: all nineteen documented functions and saved palettes, organized into sections.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.

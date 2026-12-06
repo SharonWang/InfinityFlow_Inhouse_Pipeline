@@ -1,5 +1,5 @@
 # InfinityFlow Inhouse Pipeline
-# Source this file once to load all seventeen functions and cell_qc_palettes.
+# Source this file once to load all nineteen functions and cell_qc_palettes.
 # Dependencies are checked when functions are called; sourcing performs no analysis.
 # See README.md and FUNCTIONS.md for setup, inputs, outputs and examples.
 
@@ -133,6 +133,10 @@ cell_qc_palettes$prediction_status <- c(
     "No test cells" = "#777777"
 )
 cell_qc_palettes$prediction_accents <- c(reference = "#999999", secondary_reference = "#777777", support_threshold = "#D95F5F")
+
+# Post-InfinityFlow background-comparison colors.
+cell_qc_palettes$background_before_after <- c(Before = "#8C96C6", After = "#69A9A4")
+cell_qc_palettes$background_accents <- c(reference = "#999999", residual = "#D87A91", paired_line = "#BDBDBD")
 
 # ============================================================
 # theme_cell
@@ -15341,4 +15345,1858 @@ plot_prediction_targets <- function(
         ggplot2::coord_equal() + ggplot2::labs(x = "Measured PE expression", y = "Predicted PE expression",
             title = "Held-out antibody prediction accuracy") +
         theme_cell() + ggplot2::theme(legend.position = "none")
+}
+
+# ============================================================
+# Post-InfinityFlow QC3: isotype background-correction diagnostics
+# ============================================================
+
+#' Post-InfinityFlow QC3: isotype background-correction diagnostics
+#'
+#' @description Requires dplyr, tidyr, tibble and ggplot2. Checks input/raw-prediction identity
+#'   and optional corrected-prediction identity, then summarizes antibody staining from original
+#'   well-specific measured cells and correction effects across all predicted cells. Returns
+#'   pooled (All) and expected-group summaries; All is reserved. Measured staining separation
+#'   AUC is a rank-based antibody-versus-control comparison, not held-out prediction AUC.
+#'   Raw/corrected correlations and SD retention are descriptive diagnostics, not significance
+#'   tests. Optional formula validation uses a globally fitted antibody/isotype regression per
+#'   target, not separate group fits; it does not perform or replace background correction.
+#'   Reads/writes no files and leaves matrices unchanged.
+#' @param Cell_recovery_QC List from qc_cell_recovery() for the same model run. Supplies aligned
+#'   Input_metadata, Predicted_metadata, pred_idx and group/event settings.
+#' @param Prediction_accuracy_QC List from qc_prediction_accuracy() for the same prediction
+#'   matrices and annotation. Prediction_QC supplies held-out isotype metrics joined by control
+#'   filename and group.
+#' @param xp Original input matrix in recovery-QC input order, with unchanged event identifier
+#'   and raw measured exploratory_channel. Raw measured staining is summarized after asinh(x /
+#'   cofactor).
+#' @param Pred_raw Uncorrected prediction matrix in recovery-QC prediction order. Must include
+#'   the unchanged event identifier and every annotated merged-filename target column.
+#' @param Pred_bgc Background-corrected prediction matrix with the same rows and all annotated
+#'   filename columns. Event identifier is checked when present. Without it, caller must
+#'   preserve row order; optional correction-formula validation provides an additional value
+#'   consistency check.
+#' @param Infinity_annotation Nonempty data.frame with Infinity_target, Infinity_isotype and
+#'   unique merged filenames as row names. Targets are unique; references must resolve to
+#'   self-referencing isotype controls. At least one antibody is required.
+#' @param exploratory_channel Character scalar; default "PE-A". Raw measured exploratory channel
+#'   in xp.
+#' @param cofactor Positive numeric scalar; default 150. Applies only to measured staining
+#'   summaries using asinh(raw PE / cofactor), not to prediction-matrix values.
+#' @param min_measured_cells Integer scalar at least 3; default 20. Minimum finite measured
+#'   antibody and matched-isotype cells per group for measured staining support, quantile and
+#'   separation AUC.
+#' @param min_predicted_cells Integer scalar at least 3; default 20. Minimum jointly finite
+#'   raw-antibody, raw-isotype and corrected-antibody predictions for association assessment.
+#' @param raw_cor_cutoff Numeric scalar from 0 to 1; default 0.7. Absolute raw Spearman
+#'   association at or above this threshold is flagged high.
+#' @param bgc_cor_cutoff Numeric scalar from 0 to 1; default 0.3. Absolute corrected Spearman
+#'   association at or above this threshold is flagged residual.
+#' @param signal_cutoff Numeric scalar; default 0. Measured antibody-minus-isotype median
+#'   difference on the arcsinh scale must exceed this value for above-isotype staining.
+#' @param isotype_quantile Numeric scalar strictly between 0 and 1; default 0.95. Matched
+#'   measured-isotype quantile used for fraction-above-control summaries; output column names
+#'   retain the suffix 95 even when this parameter changes.
+#' @param sd_retained_cutoff Nonnegative numeric scalar; default 0.2. Corrected/raw prediction
+#'   SD ratio below this threshold is flagged strong variance reduction.
+#' @param validate_correction Logical scalar; default TRUE. Fit raw antibody on matched raw
+#'   isotype across all predicted cells, then check corrected values against (antibody - slope *
+#'   isotype - intercept) / sqrt(slope^2 + 1). Mismatches stop execution. Unverifiable fits
+#'   produce a warning and NA status.
+#' @param validation_tolerance Positive numeric scalar; default 1e-6. Permitted absolute
+#'   correction error is this value times max(1, abs(expected corrected value)); finite-value
+#'   patterns must also agree.
+#' @param colours NULL (default) inherits recovery-QC group colors; otherwise a named vector
+#'   covering all expected groups.
+#' @param verbose Logical scalar; default TRUE. Print correction validation, staining/background
+#'   summaries and outcome counts.
+#' @return A named list containing:
+#' \describe{
+#' \item{Background_QC}{Per-antibody pooled/group diagnostics: matched control, jointly finite
+#'   predicted counts, raw/corrected Pearson and Spearman, absolute-correlation reduction,
+#'   medians, SD retention, measured staining, joined isotype prediction QC, correction-fit
+#'   status and descriptive background/staining flags.}
+#' \item{Background_summary}{By-group assessable/high/residual/reduced association counts,
+#'   median correlations/reduction, SD retention and variance-reduction counts.}
+#' \item{Measured_staining_QC}{Per-antibody pooled/group finite measured counts, arcsinh
+#'   medians/difference, control quantile, Fraction_above_isotype95, Staining_AUC and
+#'   measured-support/status flags.}
+#' \item{Staining_summary}{Group staining support, above/below-control counts, median
+#'   signal/fraction/AUC and potentially background-dominated counts.}
+#' \item{Isotype_prediction_QC}{Held-out isotype support, correlations, predictive R2 and status
+#'   from prediction-accuracy QC, keyed by control filename and group.}
+#' \item{Isotype_summary}{Per-control/group associated-antibody counts, held-out control QC,
+#'   median raw/corrected associations and staining counts.}
+#' \item{Correction_validation}{Per-antibody global regression intercept/slope, maximum
+#'   correction error and validation pass (NA if disabled or not estimable). A FALSE status
+#'   stops execution when validation is enabled.}
+#' \item{QC_status_summary}{Antibody counts by group and Background_status.}
+#' \item{Staining_status_summary}{Antibody counts by group and Staining_background_flag.}
+#' \item{Target_QC_wide}{Expected-group-specific diagnostic and staining columns, one row per
+#'   antibody.}
+#' \item{High_background_antibodies}{Pooled/group rows meeting the raw association threshold.}
+#' \item{Residual_background_antibodies}{Pooled/group rows meeting the corrected
+#'   residual-association threshold.}
+#' \item{Potential_background_dominated}{Rows combining weak measured staining and high raw
+#'   background association.}
+#' \item{Strong_variance_reduction}{Rows below the configured corrected/raw SD-retention
+#'   threshold.}
+#' \item{plots}{Named ggplot list: Background_correction, Correlation_comparison,
+#'   Measured_staining, Staining_separation, Variance_retained, Signal_vs_background and
+#'   Isotype_background. Entries requiring supported finite data are NULL when no
+#'   eligible rows are available.}
+#' \item{Settings}{Expected groups, measured channel/cofactor, support and
+#'   association/staining/variance thresholds, correction-validation settings,
+#'   BGC_eventkey_checked and resolved colors.}
+#' }
+#' @examples
+#' \dontrun{
+#' Background_correction_QC <- qc_background_correction(Cell_recovery_QC, Prediction_accuracy_QC, xp, Pred_raw, Pred_bgc, Selection_QC$Infinity_annotation)
+#' Background_correction_QC$Correction_validation
+#' Background_correction_QC$Background_summary
+#' }
+qc_background_correction <- function(
+    Cell_recovery_QC,
+    Prediction_accuracy_QC,
+    xp,
+    Pred_raw,
+    Pred_bgc,
+    Infinity_annotation,
+    exploratory_channel = "PE-A",
+    cofactor = 150,
+    min_measured_cells = 20L,
+    min_predicted_cells = 20L,
+    raw_cor_cutoff = 0.7,
+    bgc_cor_cutoff = 0.3,
+    signal_cutoff = 0,
+    isotype_quantile = 0.95,
+    sd_retained_cutoff = 0.2,
+    validate_correction = TRUE,
+    validation_tolerance = 1e-6,
+    colours = NULL,
+    verbose = TRUE
+) {
+    # Resolve dependencies locally; callers need only source the pipeline.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    # --------------------------------------------------------
+    # 1. Retrieve QC1 and QC2 outputs
+    # --------------------------------------------------------
+    input_meta <- Cell_recovery_QC$Input_metadata
+    pred_meta <- Cell_recovery_QC$Predicted_metadata
+    pred_idx <- Cell_recovery_QC$pred_idx
+    GROUP_ORDER <-
+        Cell_recovery_QC$Settings$expected_groups
+    event_col <-
+        Cell_recovery_QC$Settings$event_col
+    Prediction_QC <-
+        Prediction_accuracy_QC$Prediction_QC
+    if (is.null(colours)) {
+        colours <- Cell_recovery_QC$Settings$colours
+    }
+    stopifnot(
+        length(GROUP_ORDER) > 0L,
+        !"All" %in% GROUP_ORDER,
+        all(GROUP_ORDER %in% names(colours)),
+        cofactor > 0,
+        min_measured_cells >= 3L,
+        min_predicted_cells >= 3L,
+        raw_cor_cutoff >= 0,
+        raw_cor_cutoff <= 1,
+        bgc_cor_cutoff >= 0,
+        bgc_cor_cutoff <= 1,
+        isotype_quantile > 0,
+        isotype_quantile < 1,
+        sd_retained_cutoff >= 0,
+        validation_tolerance > 0
+    )
+    # --------------------------------------------------------
+    # 2. Prepare antibody and isotype annotation
+    # --------------------------------------------------------
+    annotation <- tibble::tibble(
+        Filename = rownames(Infinity_annotation),
+        Target = as.character(
+            Infinity_annotation$Infinity_target
+        ),
+        Isotype = as.character(
+            Infinity_annotation$Infinity_isotype
+        )
+    ) %>%
+        dplyr::mutate(
+            Type = dplyr::if_else(
+                Target == Isotype,
+                "Isotype",
+                "Antibody"
+            )
+        )
+    stopifnot(
+        nrow(annotation) > 0L,
+        !anyNA(annotation),
+        !anyDuplicated(annotation$Filename),
+        !anyDuplicated(annotation$Target),
+        all(annotation$Isotype %in% annotation$Target)
+    )
+    annotation$Isotype_filename <-
+        annotation$Filename[
+            match(
+                annotation$Isotype,
+                annotation$Target
+            )
+        ]
+    stopifnot(
+        !anyNA(annotation$Isotype_filename),
+        all(
+            annotation$Type[
+                match(
+                    annotation$Isotype_filename,
+                    annotation$Filename
+                )
+            ] == "Isotype"
+        )
+    )
+    antibody_annotation <- annotation %>%
+        dplyr::filter(Type == "Antibody")
+    stopifnot(nrow(antibody_annotation) > 0L)
+    # --------------------------------------------------------
+    # 3. Validate expression matrices and cell identity
+    # --------------------------------------------------------
+    stopifnot(
+        exploratory_channel %in% colnames(xp),
+        event_col %in% colnames(xp),
+        event_col %in% colnames(Pred_raw),
+        all(annotation$Filename %in% colnames(Pred_raw)),
+        all(annotation$Filename %in% colnames(Pred_bgc)),
+        nrow(xp) == nrow(input_meta),
+        nrow(Pred_raw) == nrow(pred_meta),
+        nrow(Pred_bgc) == nrow(pred_meta),
+        !anyDuplicated(input_meta[[event_col]]),
+        !anyDuplicated(pred_meta[[event_col]]),
+        identical(
+            as.numeric(xp[, event_col]),
+            as.numeric(input_meta[[event_col]])
+        ),
+        identical(
+            as.numeric(Pred_raw[, event_col]),
+            as.numeric(pred_meta[[event_col]])
+        ),
+        identical(
+            as.numeric(xp[pred_idx, event_col]),
+            as.numeric(pred_meta[[event_col]])
+        ),
+        all(input_meta$Merged_filename %in%
+                annotation$Filename),
+        !anyNA(input_meta$Group),
+        !anyNA(pred_meta$Group)
+    )
+    # The intermediate Pred_bgc matrix may not contain
+    # EventKey. Check it directly when available.
+    BGC_eventkey_checked <- FALSE
+    if (event_col %in% colnames(Pred_bgc)) {
+        stopifnot(
+            identical(
+                as.numeric(Pred_bgc[, event_col]),
+                as.numeric(pred_meta[[event_col]])
+            )
+        )
+        BGC_eventkey_checked <- TRUE
+    }
+    # --------------------------------------------------------
+    # 4. Internal statistical functions
+    # --------------------------------------------------------
+    safe_median <- function(x) {
+        x <- x[is.finite(x)]
+        if (length(x)) {
+            median(x)
+        } else {
+            NA_real_
+        }
+    }
+    safe_sd <- function(x) {
+        x <- x[is.finite(x)]
+        if (length(x) >= 2L) {
+            stats::sd(x)
+        } else {
+            NA_real_
+        }
+    }
+    safe_cor <- function(x, y, method = "spearman") {
+        keep <- is.finite(x) & is.finite(y)
+        x <- x[keep]
+        y <- y[keep]
+        if (
+            length(x) < 3L ||
+            !isTRUE(stats::sd(x) > 0) ||
+            !isTRUE(stats::sd(y) > 0)
+        ) {
+            return(NA_real_)
+        }
+        stats::cor(
+            x,
+            y,
+            method = method
+        )
+    }
+    # Probability that a randomly selected antibody-stained
+    # cell has higher fluorescence than an isotype-stained cell.
+    # Ties contribute 0.5.
+    staining_separation <- function(ab, iso) {
+        ab <- ab[is.finite(ab)]
+        iso <- iso[is.finite(iso)]
+        n_ab <- length(ab)
+        n_iso <- length(iso)
+        if (
+            n_ab < min_measured_cells ||
+            n_iso < min_measured_cells
+        ) {
+            return(NA_real_)
+        }
+        ranks <- rank(
+            c(ab, iso),
+            ties.method = "average"
+        )
+        (
+            sum(ranks[seq_len(n_ab)]) -
+                n_ab * (n_ab + 1) / 2
+        ) / (
+            as.double(n_ab) * n_iso
+        )
+    }
+    # --------------------------------------------------------
+    # 5. Extract original measured PE fluorescence
+    #
+    # Use a common transformation for antibody and isotype
+    # wells, rather than their separate logicle transforms.
+    # --------------------------------------------------------
+    Measured_PE <- tibble::tibble(
+        EventKey = input_meta[[event_col]],
+        Filename = as.character(
+            input_meta$Merged_filename
+        ),
+        Group = as.character(
+            input_meta$Group
+        ),
+        PE_raw = as.numeric(
+            xp[, exploratory_channel]
+        )
+    ) %>%
+        dplyr::mutate(
+            PE_asinh = asinh(
+                PE_raw / cofactor
+            )
+        )
+    measured_indices <- split(
+        seq_len(nrow(Measured_PE)),
+        Measured_PE$Filename
+    )
+    # --------------------------------------------------------
+    # 6. Evaluate actual antibody staining versus isotype
+    #
+    # Use all parsed input cells for descriptive staining QC.
+    # This is separate from held-out prediction accuracy.
+    # --------------------------------------------------------
+    Measured_staining_list <- vector(
+        "list",
+        nrow(antibody_annotation)
+    )
+    for (i in seq_len(nrow(antibody_annotation))) {
+        ab_file <- antibody_annotation$Filename[i]
+        iso_file <- antibody_annotation$Isotype_filename[i]
+        ab_idx <- measured_indices[[ab_file]]
+        iso_idx <- measured_indices[[iso_file]]
+        Measured_staining_list[[i]] <-
+            dplyr::bind_rows(
+                lapply(
+                    c("All", GROUP_ORDER),
+                    function(g) {
+                        ab_group_idx <- ab_idx
+                        iso_group_idx <- iso_idx
+                        if (g != "All") {
+                            ab_group_idx <- ab_idx[
+                                Measured_PE$Group[ab_idx] == g
+                            ]
+                            iso_group_idx <- iso_idx[
+                                Measured_PE$Group[iso_idx] == g
+                            ]
+                        }
+                        ab <- Measured_PE$PE_asinh[
+                            ab_group_idx
+                        ]
+                        iso <- Measured_PE$PE_asinh[
+                            iso_group_idx
+                        ]
+                        ab <- ab[is.finite(ab)]
+                        iso <- iso[is.finite(iso)]
+                        sufficient <-
+                            length(ab) >= min_measured_cells &&
+                            length(iso) >= min_measured_cells
+                        iso_threshold <- if (sufficient) {
+                            as.numeric(
+                                stats::quantile(
+                                    iso,
+                                    probs = isotype_quantile,
+                                    names = FALSE
+                                )
+                            )
+                        } else {
+                            NA_real_
+                        }
+                        tibble::tibble(
+                            Filename = ab_file,
+                            Target =
+                                antibody_annotation$Target[i],
+                            Isotype =
+                                antibody_annotation$Isotype[i],
+                            Isotype_filename = iso_file,
+                            Group = g,
+                            N_Ab = length(ab),
+                            N_Isotype = length(iso),
+                            Median_Ab_asinh =
+                                safe_median(ab),
+                            Median_Isotype_asinh =
+                                safe_median(iso),
+                            Median_signal_above_isotype =
+                                safe_median(ab) -
+                                safe_median(iso),
+                            Isotype_threshold_asinh =
+                                iso_threshold,
+                            Fraction_above_isotype95 =
+                                if (sufficient) {
+                                    mean(ab > iso_threshold)
+                                } else {
+                                    NA_real_
+                                },
+                            Staining_AUC =
+                                staining_separation(ab, iso),
+                            Sufficient_measured_cells =
+                                sufficient
+                        )
+                    }
+                )
+            )
+    }
+    Measured_staining_QC <- dplyr::bind_rows(
+        Measured_staining_list
+    ) %>%
+        dplyr::mutate(
+            Staining_status = dplyr::case_when(
+                !Sufficient_measured_cells ~
+                    "Insufficient measured cells",
+                !is.finite(
+                    Median_signal_above_isotype
+                ) ~
+                    "Not assessable",
+                Median_signal_above_isotype >
+                    signal_cutoff ~
+                    "Above matched isotype",
+                TRUE ~
+                    "At or below matched isotype"
+            )
+        )
+    # --------------------------------------------------------
+    # 7. Retrieve matched isotype prediction accuracy
+    # --------------------------------------------------------
+    Isotype_prediction_QC <- Prediction_QC %>%
+        dplyr::filter(
+            Type == "Isotype"
+        ) %>%
+        dplyr::transmute(
+            Isotype_filename = Filename,
+            Isotype = Target,
+            Group,
+            Isotype_N_Test = N_Test,
+            Isotype_Pearson = Pearson,
+            Isotype_Spearman = Spearman,
+            Isotype_R2 = R2,
+            Isotype_QC_status = QC_status,
+            Isotype_QC_pass = QC_pass
+        )
+    stopifnot(
+        !anyDuplicated(
+            Isotype_prediction_QC[
+                , c("Isotype_filename", "Group")
+            ]
+        )
+    )
+    # --------------------------------------------------------
+    # 8. Prepare predicted cell groups
+    # --------------------------------------------------------
+    group_indices <- setNames(
+        lapply(
+            c("All", GROUP_ORDER),
+            function(g) {
+                if (g == "All") {
+                    seq_len(nrow(pred_meta))
+                } else {
+                    which(pred_meta$Group == g)
+                }
+            }
+        ),
+        c("All", GROUP_ORDER)
+    )
+    # --------------------------------------------------------
+    # 9. Evaluate official background correction
+    #
+    # Do not overwrite or regenerate corrected expression.
+    # Reconstruct the official formula only for validation.
+    # --------------------------------------------------------
+    Background_QC_list <- vector(
+        "list",
+        nrow(antibody_annotation)
+    )
+    Correction_validation_list <- vector(
+        "list",
+        nrow(antibody_annotation)
+    )
+    for (i in seq_len(nrow(antibody_annotation))) {
+        ab_file <- antibody_annotation$Filename[i]
+        iso_file <- antibody_annotation$Isotype_filename[i]
+        antibody_raw <- as.numeric(
+            Pred_raw[, ab_file]
+        )
+        isotype_raw <- as.numeric(
+            Pred_raw[, iso_file]
+        )
+        antibody_bgc <- as.numeric(
+            Pred_bgc[, ab_file]
+        )
+        # ----------------------------------------------------
+        # 9.1. Verify the official correction formula
+        #
+        # This also checks correspondence between raw and
+        # corrected rows when Pred_bgc lacks EventKey.
+        # ----------------------------------------------------
+        intercept <- NA_real_
+        slope <- NA_real_
+        correction_error <- NA_real_
+        correction_pass <- NA
+        finite_raw <- is.finite(antibody_raw) &
+            is.finite(isotype_raw)
+        if (
+            validate_correction &&
+            sum(finite_raw) >= 3L &&
+            isTRUE(
+                stats::sd(
+                    isotype_raw[finite_raw]
+                ) > 0
+            )
+        ) {
+            fit <- stats::lm.fit(
+                x = cbind(
+                    1,
+                    isotype_raw[finite_raw]
+                ),
+                y = antibody_raw[finite_raw]
+            )
+            intercept <- unname(
+                fit$coefficients[1]
+            )
+            slope <- unname(
+                fit$coefficients[2]
+            )
+            expected_bgc <- (
+                antibody_raw -
+                slope * isotype_raw -
+                intercept
+            ) / sqrt(
+                slope^2 + 1
+            )
+            keep <- is.finite(expected_bgc) &
+                is.finite(antibody_bgc)
+            correction_pass <- FALSE
+            if (any(keep)) {
+                correction_error <- max(
+                    abs(
+                        expected_bgc[keep] -
+                        antibody_bgc[keep]
+                    )
+                )
+                correction_pass <-
+                    identical(
+                        is.finite(expected_bgc),
+                        is.finite(antibody_bgc)
+                    ) &&
+                    all(
+                        abs(
+                            expected_bgc[keep] -
+                            antibody_bgc[keep]
+                        ) <=
+                        validation_tolerance *
+                        pmax(
+                            1,
+                            abs(expected_bgc[keep])
+                        )
+                    )
+            }
+        }
+        Correction_validation_list[[i]] <-
+            tibble::tibble(
+                Filename = ab_file,
+                Target =
+                    antibody_annotation$Target[i],
+                Isotype_filename = iso_file,
+                Correction_intercept = intercept,
+                Correction_slope = slope,
+                Max_correction_error =
+                    correction_error,
+                Correction_validation_pass =
+                    correction_pass
+            )
+        # ----------------------------------------------------
+        # 9.2. Evaluate pooled and group-specific associations
+        #
+        # Use the same finite cells before and after correction.
+        # ----------------------------------------------------
+        Background_QC_list[[i]] <-
+            dplyr::bind_rows(
+                lapply(
+                    names(group_indices),
+                    function(g) {
+                        idx <- group_indices[[g]]
+                        raw <- antibody_raw[idx]
+                        iso <- isotype_raw[idx]
+                        bgc <- antibody_bgc[idx]
+                        keep <- is.finite(raw) &
+                            is.finite(iso) &
+                            is.finite(bgc)
+                        raw <- raw[keep]
+                        iso <- iso[keep]
+                        bgc <- bgc[keep]
+                        sufficient <-
+                            length(raw) >=
+                            min_predicted_cells
+                        raw_spearman <- if (sufficient) {
+                            safe_cor(raw, iso)
+                        } else {
+                            NA_real_
+                        }
+                        bgc_spearman <- if (sufficient) {
+                            safe_cor(bgc, iso)
+                        } else {
+                            NA_real_
+                        }
+                        raw_sd <- safe_sd(raw)
+                        bgc_sd <- safe_sd(bgc)
+                        tibble::tibble(
+                            Filename = ab_file,
+                            Target =
+                                antibody_annotation$Target[i],
+                            Isotype =
+                                antibody_annotation$Isotype[i],
+                            Isotype_filename = iso_file,
+                            Group = g,
+                            N_Predicted_total = length(idx),
+                            N_Predicted = length(raw),
+                            N_Nonfinite =
+                                length(idx) - length(raw),
+                            Raw_Pearson = if (sufficient) {
+                                safe_cor(raw, iso, "pearson")
+                            } else {
+                                NA_real_
+                            },
+                            BGC_Pearson = if (sufficient) {
+                                safe_cor(bgc, iso, "pearson")
+                            } else {
+                                NA_real_
+                            },
+                            Raw_Spearman = raw_spearman,
+                            BGC_Spearman = bgc_spearman,
+                            Cor_reduction =
+                                abs(raw_spearman) -
+                                abs(bgc_spearman),
+                            Median_raw =
+                                safe_median(raw),
+                            Median_isotype =
+                                safe_median(iso),
+                            Median_bgc =
+                                safe_median(bgc),
+                            SD_raw = raw_sd,
+                            SD_bgc = bgc_sd,
+                            SD_retained = if (
+                                isTRUE(raw_sd > 0)
+                            ) {
+                                bgc_sd / raw_sd
+                            } else {
+                                NA_real_
+                            },
+                            Sufficient_predicted_cells =
+                                sufficient
+                        )
+                    }
+                )
+            )
+        if (verbose && i %% 50L == 0L) {
+            message(
+                "Evaluated ",
+                i,
+                "/",
+                nrow(antibody_annotation),
+                " antibodies"
+            )
+        }
+    }
+    Correction_validation <- dplyr::bind_rows(
+        Correction_validation_list
+    )
+    if (validate_correction) {
+        failed <- Correction_validation %>%
+            dplyr::filter(
+                Correction_validation_pass %in% FALSE
+            )
+        if (nrow(failed) > 0L) {
+            print(failed)
+            stop(
+                "Official background-correction validation ",
+                "failed. Check prediction matrix alignment ",
+                "and InfinityFlow version."
+            )
+        }
+        if (
+            anyNA(
+                Correction_validation$
+                    Correction_validation_pass
+            )
+        ) {
+            warning(
+                "Some corrections could not be verified, ",
+                "for example because of constant isotype ",
+                "predictions."
+            )
+        }
+    }
+    # --------------------------------------------------------
+    # 10. Integrate background and measured staining QC
+    # --------------------------------------------------------
+    Background_QC <- dplyr::bind_rows(
+        Background_QC_list
+    ) %>%
+        dplyr::left_join(
+            Measured_staining_QC,
+            by = c(
+                "Filename",
+                "Target",
+                "Isotype",
+                "Isotype_filename",
+                "Group"
+            )
+        ) %>%
+        dplyr::left_join(
+            Isotype_prediction_QC,
+            by = c(
+                "Isotype_filename",
+                "Isotype",
+                "Group"
+            )
+        ) %>%
+        dplyr::left_join(
+            Correction_validation %>%
+                dplyr::select(
+                    Filename,
+                    Correction_intercept,
+                    Correction_slope,
+                    Correction_validation_pass
+                ),
+            by = "Filename"
+        ) %>%
+        dplyr::mutate(
+            High_background_association =
+                abs(Raw_Spearman) >= raw_cor_cutoff,
+            Residual_background_association =
+                abs(BGC_Spearman) >= bgc_cor_cutoff,
+            Background_reduced =
+                Cor_reduction > 0,
+            Strong_variance_reduction =
+                SD_retained < sd_retained_cutoff,
+            Background_status = dplyr::case_when(
+                !Sufficient_predicted_cells ~
+                    "Insufficient predicted cells",
+                !is.finite(Raw_Spearman) |
+                    !is.finite(BGC_Spearman) ~
+                    "Not assessable",
+                Residual_background_association ~
+                    "Residual association",
+                High_background_association &
+                    Background_reduced ~
+                    "High background reduced",
+                TRUE ~
+                    "Low residual association"
+            ),
+            Staining_background_flag =
+                dplyr::case_when(
+                    !Sufficient_measured_cells |
+                        !is.finite(
+                            Median_signal_above_isotype
+                        ) ~
+                        "Insufficient staining evidence",
+                    Median_signal_above_isotype <=
+                        signal_cutoff &
+                        High_background_association %in% TRUE ~
+                        "Potential background-dominated signal",
+                    Median_signal_above_isotype <=
+                        signal_cutoff ~
+                        "Weak staining separation",
+                    Residual_background_association %in% TRUE ~
+                        "Staining with residual association",
+                    !is.finite(BGC_Spearman) ~
+                        "Staining; correction not assessable",
+                    TRUE ~
+                        "Staining supported"
+                )
+        )
+    # --------------------------------------------------------
+    # 11. Summarize correction effectiveness
+    # --------------------------------------------------------
+    Background_summary <- Background_QC %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            N_Assessable = sum(
+                is.finite(Raw_Spearman) &
+                is.finite(BGC_Spearman)
+            ),
+            Median_abs_cor_before =
+                safe_median(
+                    abs(Raw_Spearman)
+                ),
+            Median_abs_cor_after =
+                safe_median(
+                    abs(BGC_Spearman)
+                ),
+            Median_cor_reduction =
+                safe_median(Cor_reduction),
+            N_High_background = sum(
+                High_background_association,
+                na.rm = TRUE
+            ),
+            N_Residual_background = sum(
+                Residual_background_association,
+                na.rm = TRUE
+            ),
+            N_Background_reduced = sum(
+                Background_reduced,
+                na.rm = TRUE
+            ),
+            Median_SD_retained =
+                safe_median(SD_retained),
+            N_Strong_variance_reduction = sum(
+                Strong_variance_reduction,
+                na.rm = TRUE
+            ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 12. Summarize measured staining support
+    # --------------------------------------------------------
+    Staining_summary <- Background_QC %>%
+        dplyr::group_by(Group) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            N_Sufficient_measured_cells =
+                sum(Sufficient_measured_cells),
+            N_Above_isotype = sum(
+                Staining_status ==
+                    "Above matched isotype"
+            ),
+            N_At_or_below_isotype = sum(
+                Staining_status ==
+                    "At or below matched isotype"
+            ),
+            Median_signal_above_isotype =
+                safe_median(
+                    Median_signal_above_isotype[
+                        Sufficient_measured_cells
+                    ]
+                ),
+            Median_fraction_above_isotype95 =
+                safe_median(
+                    Fraction_above_isotype95
+                ),
+            Median_staining_AUC =
+                safe_median(Staining_AUC),
+            N_Potential_background_dominated = sum(
+                Staining_background_flag ==
+                    "Potential background-dominated signal"
+            ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 13. Summarize by matched isotype class
+    # --------------------------------------------------------
+    Isotype_summary <- Background_QC %>%
+        dplyr::group_by(
+            Isotype,
+            Isotype_filename,
+            Group
+        ) %>%
+        dplyr::summarise(
+            N_Antibodies = dplyr::n(),
+            Isotype_N_Test = dplyr::first(
+                Isotype_N_Test
+            ),
+            Isotype_Spearman = dplyr::first(
+                Isotype_Spearman
+            ),
+            Isotype_R2 = dplyr::first(
+                Isotype_R2
+            ),
+            Isotype_QC_status = dplyr::first(
+                Isotype_QC_status
+            ),
+            Median_abs_cor_before =
+                safe_median(
+                    abs(Raw_Spearman)
+                ),
+            Median_abs_cor_after =
+                safe_median(
+                    abs(BGC_Spearman)
+                ),
+            N_High_background = sum(
+                High_background_association,
+                na.rm = TRUE
+            ),
+            N_Residual_background = sum(
+                Residual_background_association,
+                na.rm = TRUE
+            ),
+            N_Above_isotype = sum(
+                Staining_status ==
+                    "Above matched isotype"
+            ),
+            .groups = "drop"
+        )
+    # --------------------------------------------------------
+    # 14. Generate wide antibody-level QC table
+    # --------------------------------------------------------
+    Target_QC_wide <- Background_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Isotype,
+            Isotype_filename,
+            Group,
+            Raw_Spearman,
+            BGC_Spearman,
+            Cor_reduction,
+            SD_retained,
+            Isotype_N_Test,
+            Isotype_Spearman,
+            Isotype_R2,
+            Isotype_QC_status,
+            N_Ab,
+            N_Isotype,
+            Median_signal_above_isotype,
+            Fraction_above_isotype95,
+            Staining_AUC,
+            Background_status,
+            Staining_status,
+            Staining_background_flag,
+            High_background_association,
+            Residual_background_association,
+            Strong_variance_reduction
+        ) %>%
+        tidyr::pivot_wider(
+            names_from = Group,
+            values_from = -c(
+                Filename,
+                Target,
+                Isotype,
+                Isotype_filename,
+                Group
+            )
+        )
+    # --------------------------------------------------------
+    # 15. Plot 1: correlation before and after correction
+    # --------------------------------------------------------
+    Cor_plot_data <- Background_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER,
+            is.finite(Raw_Spearman),
+            is.finite(BGC_Spearman)
+        ) %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Group,
+            Raw_Spearman,
+            BGC_Spearman
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Raw_Spearman,
+                BGC_Spearman
+            ),
+            names_to = "Correction",
+            values_to = "Correlation"
+        ) %>%
+        dplyr::mutate(
+            Abs_correlation = abs(Correlation),
+            Correction = factor(
+                Correction,
+                levels = c(
+                    "Raw_Spearman",
+                    "BGC_Spearman"
+                ),
+                labels = c(
+                    "Before",
+                    "After"
+                )
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_background_correction <- NULL
+    if (nrow(Cor_plot_data) > 0L) {
+        p_background_correction <- ggplot2::ggplot(
+            Cor_plot_data,
+            ggplot2::aes(
+                x = Correction,
+                y = Abs_correlation
+            )
+        ) +
+            ggplot2::geom_line(
+                ggplot2::aes(group = Filename),
+                colour = "#BDBDBD",
+                linewidth = 0.3,
+                alpha = 0.45
+            ) +
+            ggplot2::geom_violin(
+                ggplot2::aes(fill = Group),
+                width = 0.8,
+                trim = TRUE,
+                alpha = 0.6
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                outlier.shape = NA,
+                fill = "white"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = raw_cor_cutoff,
+                linetype = "dashed",
+                colour = "#999999"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = bgc_cor_cutoff,
+                linetype = "dotted",
+                colour = "#D87A91"
+            ) +
+            ggplot2::facet_wrap(~ Group) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::scale_y_continuous(
+                limits = c(0, 1)
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = "|Spearman correlation with isotype|",
+                title = "InfinityFlow background correction"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 16. Plot 2: correction effectiveness per antibody
+        # --------------------------------------------------------
+    }
+    Background_plot_data <- Background_QC %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        dplyr::mutate(
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_correlation_comparison <- ggplot2::ggplot(
+        Background_plot_data,
+        ggplot2::aes(
+            x = abs(Raw_Spearman),
+            y = abs(BGC_Spearman)
+        )
+    ) +
+        ggplot2::geom_abline(
+            slope = 1,
+            intercept = 0,
+            colour = "#999999",
+            linetype = "dashed"
+        ) +
+        ggplot2::geom_vline(
+            xintercept = raw_cor_cutoff,
+            linetype = "dotted"
+        ) +
+        ggplot2::geom_hline(
+            yintercept = bgc_cor_cutoff,
+            linetype = "dotted"
+        ) +
+        ggplot2::geom_point(
+            ggplot2::aes(colour = Group),
+            size = 2,
+            alpha = 0.7,
+            na.rm = TRUE
+        ) +
+        ggplot2::facet_wrap(~ Group) +
+        ggplot2::scale_colour_manual(
+            values = colours
+        ) +
+        ggplot2::coord_equal(
+            xlim = c(0, 1),
+            ylim = c(0, 1)
+        ) +
+        ggplot2::labs(
+            x = "|Correlation| before correction",
+            y = "|Correlation| after correction",
+            title = "Background correction per antibody"
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
+    # --------------------------------------------------------
+    # 17. Plot 3: measured antibody versus matched isotype
+    # --------------------------------------------------------
+    p_measured_staining <- NULL
+    if (any(Background_plot_data$Sufficient_measured_cells %in% TRUE)) {
+        p_measured_staining <- Background_plot_data %>%
+            dplyr::filter(
+                Sufficient_measured_cells
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Median_Isotype_asinh,
+                    y = Median_Ab_asinh,
+                    colour = Group
+                )
+            ) +
+            ggplot2::geom_abline(
+                slope = 1,
+                intercept = 0,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_point(
+                size = 2,
+                alpha = 0.7
+            ) +
+            ggplot2::facet_wrap(~ Group) +
+            ggplot2::scale_colour_manual(
+                values = colours
+            ) +
+            ggplot2::coord_equal() +
+            ggplot2::labs(
+                x = "Measured isotype median (asinh)",
+                y = "Measured antibody median (asinh)",
+                title = "Antibody staining above matched isotype"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 18. Plot 4: measured staining separation
+        # --------------------------------------------------------
+    }
+    Staining_plot_data <- Background_plot_data %>%
+        dplyr::filter(
+            Sufficient_measured_cells
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Median_signal_above_isotype,
+                Fraction_above_isotype95,
+                Staining_AUC
+            ),
+            names_to = "Metric",
+            values_to = "Value"
+        ) %>%
+        dplyr::filter(
+            is.finite(Value)
+        )
+    Staining_reference <- tibble::tibble(
+        Metric = c(
+            "Median_signal_above_isotype",
+            "Fraction_above_isotype95",
+            "Staining_AUC"
+        ),
+        Reference = c(
+            signal_cutoff,
+            1 - isotype_quantile,
+            0.5
+        )
+    )
+    p_staining_separation <- NULL
+    if (nrow(Staining_plot_data) > 0L) {
+        p_staining_separation <- ggplot2::ggplot(
+            Staining_plot_data,
+            ggplot2::aes(
+                x = Group,
+                y = Value,
+                fill = Group
+            )
+        ) +
+            ggplot2::geom_hline(
+                data = Staining_reference,
+                ggplot2::aes(yintercept = Reference),
+                inherit.aes = FALSE,
+                linetype = "dashed",
+                colour = "#999999"
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6,
+                linewidth = 0.3
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                outlier.shape = NA,
+                fill = "white"
+            ) +
+            ggplot2::geom_jitter(
+                width = 0.12,
+                size = 0.8,
+                alpha = 0.4
+            ) +
+            ggplot2::facet_wrap(
+                ~ Metric,
+                scales = "free_y",
+                nrow = 1,
+                labeller = ggplot2::as_labeller(c(
+                    Median_signal_above_isotype =
+                        "Signal above isotype",
+                    Fraction_above_isotype95 =
+                        paste0(
+                            "Fraction above isotype Q",
+                            100 * isotype_quantile
+                        ),
+                    Staining_AUC =
+                        "Staining separation AUC"
+                ))
+            ) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::labs(
+                x = NULL,
+                y = NULL,
+                title = "Measured antibody staining support"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 19. Plot 5: variance retained after correction
+        # --------------------------------------------------------
+    }
+    p_variance_retained <- NULL
+    if (any(is.finite(Background_plot_data$SD_retained))) {
+        p_variance_retained <- Background_plot_data %>%
+            dplyr::filter(
+                is.finite(SD_retained)
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = Group,
+                    y = SD_retained,
+                    fill = Group
+                )
+            ) +
+            ggplot2::geom_hline(
+                yintercept = 1,
+                colour = "#999999",
+                linetype = "dashed"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = sd_retained_cutoff,
+                colour = "#D87A91",
+                linetype = "dotted"
+            ) +
+            ggplot2::geom_violin(
+                trim = TRUE,
+                alpha = 0.6,
+                linewidth = 0.3
+            ) +
+            ggplot2::geom_boxplot(
+                width = 0.13,
+                outlier.shape = NA,
+                fill = "white"
+            ) +
+            ggplot2::geom_jitter(
+                width = 0.12,
+                size = 0.8,
+                alpha = 0.4
+            ) +
+            ggplot2::scale_fill_manual(
+                values = colours
+            ) +
+            ggplot2::expand_limits(y = 0) +
+            ggplot2::labs(
+                x = NULL,
+                y = "Corrected SD / uncorrected SD",
+                title = "Expression variability after correction"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 20. Plot 6: background association vs staining support
+        # --------------------------------------------------------
+    }
+    p_signal_vs_background <- NULL
+    if (any(Background_plot_data$Sufficient_measured_cells %in% TRUE & is.finite(Background_plot_data$Raw_Spearman) & is.finite(Background_plot_data$Median_signal_above_isotype))) {
+        p_signal_vs_background <- Background_plot_data %>%
+            dplyr::filter(
+                Sufficient_measured_cells,
+                is.finite(Raw_Spearman),
+                is.finite(Median_signal_above_isotype)
+            ) %>%
+            ggplot2::ggplot(
+                ggplot2::aes(
+                    x = abs(Raw_Spearman),
+                    y = Median_signal_above_isotype,
+                    colour = Group
+                )
+            ) +
+            ggplot2::geom_vline(
+                xintercept = raw_cor_cutoff,
+                linetype = "dashed",
+                colour = "#999999"
+            ) +
+            ggplot2::geom_hline(
+                yintercept = signal_cutoff,
+                linetype = "dashed",
+                colour = "#999999"
+            ) +
+            ggplot2::geom_point(
+                size = 2,
+                alpha = 0.75
+            ) +
+            ggplot2::facet_wrap(~ Group) +
+            ggplot2::scale_colour_manual(
+                values = colours
+            ) +
+            ggplot2::coord_cartesian(
+                xlim = c(0, 1)
+            ) +
+            ggplot2::labs(
+                x = "|Antibody-isotype prediction correlation|",
+                y = "Measured signal above isotype (asinh)",
+                title = "Staining support versus background association"
+            ) +
+            theme_cell() +
+            ggplot2::theme(
+                legend.position = "none"
+            )
+        # --------------------------------------------------------
+        # 21. Plot 7: correction by isotype class
+        # --------------------------------------------------------
+    }
+    Isotype_plot_data <- Isotype_summary %>%
+        dplyr::filter(
+            Group %in% GROUP_ORDER
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Median_abs_cor_before,
+                Median_abs_cor_after
+            ),
+            names_to = "Correction",
+            values_to = "Median_abs_cor"
+        ) %>%
+        dplyr::mutate(
+            Correction = factor(
+                Correction,
+                levels = c(
+                    "Median_abs_cor_before",
+                    "Median_abs_cor_after"
+                ),
+                labels = c(
+                    "Before",
+                    "After"
+                )
+            ),
+            Group = factor(
+                Group,
+                levels = GROUP_ORDER
+            )
+        )
+    p_isotype_background <- ggplot2::ggplot(
+        Isotype_plot_data,
+        ggplot2::aes(
+            x = Median_abs_cor,
+            y = Isotype,
+            fill = Correction
+        )
+    ) +
+        ggplot2::geom_col(
+            position = ggplot2::position_dodge(
+                width = 0.75
+            ),
+            width = 0.65
+        ) +
+        ggplot2::geom_vline(
+            xintercept = bgc_cor_cutoff,
+            linetype = "dotted"
+        ) +
+        ggplot2::facet_wrap(~ Group) +
+        ggplot2::scale_fill_manual(
+            values = c(
+                Before = "#8C96C6",
+                After = "#69A9A4"
+            )
+        ) +
+        ggplot2::scale_x_continuous(
+            limits = c(0, 1)
+        ) +
+        ggplot2::labs(
+            x = "Median |antibody-isotype correlation|",
+            y = NULL,
+            title = "Background correction by isotype class"
+        ) +
+        theme_cell()
+    # --------------------------------------------------------
+    # 22. Overall QC summary
+    # --------------------------------------------------------
+    QC_status_summary <- Background_QC %>%
+        dplyr::count(
+            Group,
+            Background_status,
+            name = "N_Antibodies"
+        )
+    Staining_status_summary <- Background_QC %>%
+        dplyr::count(
+            Group,
+            Staining_background_flag,
+            name = "N_Antibodies"
+        )
+    if (verbose) {
+        cat("\n========================================\n")
+        cat("QC3. InfinityFlow background correction\n")
+        cat("========================================\n\n")
+        cat(
+            "Exploratory antibodies:",
+            nrow(antibody_annotation),
+            "\n"
+        )
+        cat(
+            "Matched isotype controls:",
+            dplyr::n_distinct(
+                antibody_annotation$Isotype_filename
+            ),
+            "\n"
+        )
+        cat(
+            "Correction validation passed:",
+            sum(
+                Correction_validation$
+                    Correction_validation_pass,
+                na.rm = TRUE
+            ),
+            "/",
+            nrow(Correction_validation),
+            "\n\n"
+        )
+        cat("Background correction summary:\n")
+        print(
+            as.data.frame(Background_summary),
+            row.names = FALSE
+        )
+        cat("\nMeasured staining summary:\n")
+        print(
+            as.data.frame(Staining_summary),
+            row.names = FALSE
+        )
+        cat("\nBackground QC outcomes:\n")
+        print(
+            QC_status_summary,
+            n = Inf
+        )
+        cat("\nStaining QC outcomes:\n")
+        print(
+            Staining_status_summary,
+            n = Inf
+        )
+        cat("\n========================================\n")
+    }
+    # --------------------------------------------------------
+    # 23. Return QC3 outputs
+    # --------------------------------------------------------
+    return(list(
+        Background_QC =
+            Background_QC,
+        Background_summary =
+            Background_summary,
+        Measured_staining_QC =
+            Measured_staining_QC,
+        Staining_summary =
+            Staining_summary,
+        Isotype_prediction_QC =
+            Isotype_prediction_QC,
+        Isotype_summary =
+            Isotype_summary,
+        Correction_validation =
+            Correction_validation,
+        QC_status_summary =
+            QC_status_summary,
+        Staining_status_summary =
+            Staining_status_summary,
+        Target_QC_wide =
+            Target_QC_wide,
+        High_background_antibodies =
+            Background_QC %>%
+                dplyr::filter(
+                    High_background_association %in% TRUE
+                ),
+        Residual_background_antibodies =
+            Background_QC %>%
+                dplyr::filter(
+                    Residual_background_association %in% TRUE
+                ),
+        Potential_background_dominated =
+            Background_QC %>%
+                dplyr::filter(
+                    Staining_background_flag ==
+                        "Potential background-dominated signal"
+                ),
+        Strong_variance_reduction =
+            Background_QC %>%
+                dplyr::filter(
+                    Strong_variance_reduction %in% TRUE
+                ),
+        plots = list(
+            Background_correction =
+                p_background_correction,
+            Correlation_comparison =
+                p_correlation_comparison,
+            Measured_staining =
+                p_measured_staining,
+            Staining_separation =
+                p_staining_separation,
+            Variance_retained =
+                p_variance_retained,
+            Signal_vs_background =
+                p_signal_vs_background,
+            Isotype_background =
+                p_isotype_background
+        ),
+        Settings = list(
+            expected_groups =
+                GROUP_ORDER,
+            exploratory_channel =
+                exploratory_channel,
+            cofactor = cofactor,
+            min_measured_cells =
+                min_measured_cells,
+            min_predicted_cells =
+                min_predicted_cells,
+            raw_cor_cutoff =
+                raw_cor_cutoff,
+            bgc_cor_cutoff =
+                bgc_cor_cutoff,
+            signal_cutoff =
+                signal_cutoff,
+            isotype_quantile =
+                isotype_quantile,
+            sd_retained_cutoff =
+                sd_retained_cutoff,
+            validate_correction =
+                validate_correction,
+            validation_tolerance =
+                validation_tolerance,
+            BGC_eventkey_checked =
+                BGC_eventkey_checked,
+            colours = colours
+        )
+    ))
+}
+
+
+# ============================================================
+# Plot individual antibody background correction
+# ============================================================
+
+#' Plot individual antibody background correction
+#'
+#' @description Requires dplyr, tidyr, tibble and ggplot2, plus theme_cell(). Plots predicted
+#'   matched-isotype values against raw antibody predictions and corrected residuals. Filters
+#'   nonfinite plotted pairs and facets target/correction rows by group columns. Spearman labels
+#'   are taken from the complete QC result, not recomputed on the displayed subsample. Returns a
+#'   plot; does not save files or modify prediction matrices.
+#' @details When a corrected event identifier is present, its order is checked against
+#'   recovery metadata. Otherwise row order must be preserved by the caller. Plotted
+#'   pairs require jointly finite isotype, raw-antibody and corrected-antibody values,
+#'   so the same finite cells appear in both correction states.
+#' @param Background_correction_QC List from qc_background_correction(), containing
+#'   Background_QC and Settings with expected groups and colors.
+#' @param Cell_recovery_QC Matching recovery-QC list supplying Predicted_metadata and
+#'   event-column settings.
+#' @param Pred_raw Uncorrected prediction matrix with rows aligned to recovery metadata,
+#'   unchanged event identifiers, and selected antibody/control filename columns.
+#' @param Pred_bgc Corrected prediction matrix with the same rows and selected antibody filename
+#'   columns. Use the same aligned matrix assessed by qc_background_correction().
+#' @param targets Nonempty character vector of antibody Target names from Background_QC (not
+#'   filenames or self-referencing control names), in desired facet order. Unknown targets cause
+#'   an error.
+#' @param max_cells_per_group Positive integer scalar; default 2000. Maximum displayed predicted
+#'   cells per group. The same sampled row indices are reused for every selected antibody and
+#'   before/after state.
+#' @param point_size Positive numeric scalar; default 0.8. Scatter-point size.
+#' @param point_alpha Numeric scalar from 0 to 1; default 0.4. Scatter-point transparency.
+#' @param seed Integer scalar; default 1234. Passed to set.seed() before group sampling. The
+#'   function changes the session RNG state; fixed inputs and seed reproduce sampled points.
+#' @return A ggplot object with sampled before/after target panels, group colors and full-data
+#'   Spearman labels. The plot data contains Target, Group, Isotype, Correction and Expression.
+#' @examples
+#' \dontrun{
+#' p <- plot_background_targets(Background_correction_QC, Cell_recovery_QC, Pred_raw, Pred_bgc, targets = c("CD3"), max_cells_per_group = 2000L)
+#' print(p)
+#' }
+plot_background_targets <- function(
+    Background_correction_QC,
+    Cell_recovery_QC,
+    Pred_raw,
+    Pred_bgc,
+    targets,
+    max_cells_per_group = 2000L,
+    point_size = 0.8,
+    point_alpha = 0.4,
+    seed = 1234L
+) {
+    # Resolve dependencies locally; callers need only source the pipeline.
+    if (!requireNamespace("dplyr", quietly = TRUE)) stop("The dplyr package is required.")
+    if (!requireNamespace("tidyr", quietly = TRUE)) stop("The tidyr package is required.")
+    if (!requireNamespace("tibble", quietly = TRUE)) stop("The tibble package is required.")
+    if (!requireNamespace("ggplot2", quietly = TRUE)) stop("The ggplot2 package is required.")
+    `%>%` <- dplyr::`%>%`
+
+    meta <- Cell_recovery_QC$Predicted_metadata
+    groups <-
+        Background_correction_QC$
+            Settings$expected_groups
+    colours <-
+        Background_correction_QC$
+            Settings$colours
+    event_col <-
+        Cell_recovery_QC$Settings$event_col
+    stopifnot(
+        nrow(Pred_raw) == nrow(meta),
+        nrow(Pred_bgc) == nrow(meta),
+        identical(
+            as.numeric(Pred_raw[, event_col]),
+            as.numeric(meta[[event_col]])
+        ),
+        max_cells_per_group > 0L,
+        length(targets) > 0L
+    )
+    # Corrected rows must describe the same cells whenever identities are available.
+    if (event_col %in% colnames(Pred_bgc)) {
+        stopifnot(identical(as.numeric(Pred_bgc[, event_col]),
+                            as.numeric(meta[[event_col]])))
+    }
+    annotation <- Background_correction_QC$
+        Background_QC %>%
+        dplyr::select(
+            Filename,
+            Target,
+            Isotype_filename
+        ) %>%
+        dplyr::distinct() %>%
+        dplyr::filter(
+            Target %in% targets
+        )
+    unknown <- setdiff(
+        targets,
+        annotation$Target
+    )
+    if (length(unknown)) {
+        stop(
+            "Unknown targets: ",
+            paste(unknown, collapse = ", ")
+        )
+    }
+    # Use the same sampled cells for all selected antibodies
+    # and before/after correction.
+    set.seed(seed)
+    group_indices <- setNames(
+        lapply(
+            groups,
+            function(g) {
+                idx <- which(
+                    meta$Group == g
+                )
+                if (
+                    length(idx) >
+                    max_cells_per_group
+                ) {
+                    idx <- sample(
+                        idx,
+                        max_cells_per_group
+                    )
+                }
+                idx
+            }
+        ),
+        groups
+    )
+    plot_data <- dplyr::bind_rows(
+        lapply(
+            seq_len(nrow(annotation)),
+            function(i) {
+                ab_file <- annotation$Filename[i]
+                iso_file <-
+                    annotation$Isotype_filename[i]
+                dplyr::bind_rows(
+                    lapply(
+                        groups,
+                        function(g) {
+                            idx <- group_indices[[g]]
+                            tibble::tibble(
+                                Target =
+                                    annotation$Target[i],
+                                Group = g,
+                                Isotype =
+                                    Pred_raw[idx, iso_file],
+                                Before =
+                                    Pred_raw[idx, ab_file],
+                                After =
+                                    Pred_bgc[idx, ab_file]
+                            )
+                        }
+                    )
+                )
+            }
+        )
+    ) %>%
+        # Retain the same finite cells in both correction states.
+        dplyr::filter(is.finite(Isotype), is.finite(Before), is.finite(After)) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Before,
+                After
+            ),
+            names_to = "Correction",
+            values_to = "Expression"
+        ) %>%
+        dplyr::filter(
+            is.finite(Isotype),
+            is.finite(Expression)
+        ) %>%
+        dplyr::mutate(
+            Target = factor(
+                Target,
+                levels = targets
+            ),
+            Group = factor(
+                Group,
+                levels = groups
+            ),
+            Correction = factor(
+                Correction,
+                levels = c(
+                    "Before",
+                    "After"
+                )
+            )
+        )
+    stat_data <- Background_correction_QC$
+        Background_QC %>%
+        dplyr::filter(
+            Target %in% targets,
+            Group %in% groups
+        ) %>%
+        dplyr::select(
+            Target,
+            Group,
+            Raw_Spearman,
+            BGC_Spearman
+        ) %>%
+        tidyr::pivot_longer(
+            cols = c(
+                Raw_Spearman,
+                BGC_Spearman
+            ),
+            names_to = "Correction",
+            values_to = "Spearman"
+        ) %>%
+        dplyr::mutate(
+            Correction = factor(
+                Correction,
+                levels = c(
+                    "Raw_Spearman",
+                    "BGC_Spearman"
+                ),
+                labels = c(
+                    "Before",
+                    "After"
+                )
+            ),
+            Target = factor(
+                Target,
+                levels = targets
+            ),
+            Group = factor(
+                Group,
+                levels = groups
+            ),
+            Label = paste0(
+                "Spearman = ",
+                sprintf("%.2f", Spearman)
+            )
+        )
+    ggplot2::ggplot(
+        plot_data,
+        ggplot2::aes(
+            x = Isotype,
+            y = Expression
+        )
+    ) +
+        ggplot2::geom_point(
+            ggplot2::aes(colour = Group),
+            size = point_size,
+            alpha = point_alpha
+        ) +
+        ggplot2::geom_text(
+            data = stat_data,
+            ggplot2::aes(
+                x = -Inf,
+                y = Inf,
+                label = Label
+            ),
+            inherit.aes = FALSE,
+            hjust = -0.1,
+            vjust = 1.2,
+            size = 3
+        ) +
+        ggplot2::facet_grid(
+            Target + Correction ~ Group,
+            scales = "free"
+        ) +
+        ggplot2::scale_colour_manual(
+            values = colours
+        ) +
+        ggplot2::labs(
+            x = "Predicted matched isotype",
+            y = "Predicted antibody / corrected residual",
+            title = "Individual antibody background correction",
+            subtitle = paste0(
+                "Up to ",
+                max_cells_per_group,
+                " displayed cells per group"
+            )
+        ) +
+        theme_cell() +
+        ggplot2::theme(
+            legend.position = "none"
+        )
 }
