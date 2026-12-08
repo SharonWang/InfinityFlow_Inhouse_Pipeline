@@ -1,7 +1,7 @@
 # InfinityFlow Inhouse Pipeline
 
 - Reusable R functions for in-house InfinityFlow studies.
-- Includes twenty-four functions for layout annotation, FCS import, technical QC, cell-count QC, and consistent plotting.
+- Includes twenty-four functions spanning input QC, FCS preparation, prediction QC, differential protein expression and plotting.
 
 ## Function guide
 
@@ -30,32 +30,112 @@ source("InfinityFlow_Inhouse_Pipeline.R")
 - This repository is a sourced function collection; it does not require package installation.
 - Follow the [example workflow](scripts/example_workflow.R), replacing its input paths and study labels.
 
+## Pipeline notebooks
+
+Run the notebooks in numerical order using an **R Jupyter kernel**. These are study-specific worked examples with saved tables and figures; source the reusable functions from the repository root R file.
+
+| Order | Notebook | What it does | Required inputs | Main outputs / next handoff |
+|---|---|---|---|---|
+| 01 | [Input QC and InfinityFlow preparation](notebooks/01_QC_input.ipynb) | Annotates wells and FCS exports; imports events; runs input QC1–QC6; selects antibodies; merges FCS files; prepares channel roles. | LEGENDScreen Excel layout, per-well FCS exports, tissue/sample labels and exploratory channel. | QC reports/plots, selected metadata and annotations, `merged_fcs/`, `Cell_metadata.rds`, `backbone_specification.csv` for notebook 02. |
+| 02 | [InfinityFlow and prediction QC](notebooks/02_InfinityFlow.ipynb) | Fits the full-backbone XGBoost model through `infinityFlow::infinity_flow()`; runs post-fit QC1–QC4; plots prediction accuracy, background correction and tissue concordance. | Notebook 01 merged FCS, channel-role CSV, InfinityFlow annotation and cell provenance. | Corrected predictions, antibody ID table, saved intermediates, prediction metadata, feature QC, background QC and tissue-candidate reports for notebook 03. |
+| 03 | [Seurat, limma and protein visualization](notebooks/03_Seurat_Limma.ipynb) | Builds measured `raw` and predicted `imputed` assays; adds feature/cell QC metadata; runs PCA/UMAP; compares SI populations with Colon; subclusters Colon cells and tests cluster markers. | Corrected prediction CSV, antibody ID table, channel-role CSV, predicted-cell metadata, prediction QC and background QC. | Seurat RDS objects, pairwise/cluster DE tables, protein heatmaps, UMAPs and marker/isotype summaries. |
+
+### Configure before running
+
+| Setting | What to check or change |
+|---|---|
+| R kernel | Install Jupyter and IRkernel in your analysis environment, then select an available R kernel. Saved kernel name `ir542` is the author's environment label, not a package-version requirement. |
+| Function source | The first source cell locates `InfinityFlow_Inhouse_Pipeline.R` from the repository root or `notebooks/`. If launched elsewhere, set `PIPELINE_FILE` to its full path. |
+| Study paths | Replace the saved HPC paths in `BASE_DIR`, `INPUT_DIR`, `INFINITY_DIR`, `RESULT_DIR` and `OUTDIR`; keep notebook 01 output paths aligned with notebook 02 inputs, and notebook 02 exports aligned with notebook 03 inputs. |
+| Panel and groups | Replace SI/Colon, sample/subpopulation labels, workbook/FCS locations, channels, thresholds, exclusions and displayed proteins for your study. Notebook 01's positional channel-role vector is panel-specific: inspect the channel table before assigning it; keep EventKey as `discard`. |
+| Model resources | Notebook 02 currently uses seed 1234, four cores, all input events, 1,000 prediction events per well and XGBoost with 500 rounds / eta 0.05. Adapt to allocated resources and study needs; retain intermediate RDS files for prediction QC. |
+| Statistical unit | Notebook 03's supplied DE calls use cells as analysis units and are exploratory. For biological inference, supply independent sample IDs through `sample_col`; use `paired = TRUE` only for matched samples. `Sample` in this example labels populations, so it is not automatically a donor identifier. |
+| Saved outputs | Outputs show the author's previous study run and are retained for inspection. Re-run sequentially after configuration; these study notebooks have not been re-executed against your data in this update. Notebook 01 currently permits overwriting merged FCS exports. |
+
+### Files passed between notebooks
+
+Paths below are relative to the example study analysis directory (`INPUT_DIR`, currently `BASE_DIR/analysis_v3`), **not** this Git repository.
+
+| Producer → consumer | Relative path | Contents / use |
+|---|---|---|
+| 01 → 02 | `merged_fcs/` | Selected per-well merged FCS, including EventKey provenance. |
+| 01 → 02 | `QC6_Antibody_selection/Infinity_annotation.rds` | Target/isotype mapping used for model annotation. |
+| 01 → 02 | `Cell_metadata.rds` | Original event identity and biological metadata. |
+| 01 → 02 and 03 | `backbone_specification.csv` | Channel descriptions and manually reviewed roles. |
+| 02 → 03 | `InfinityFlow/Full_backbone/predicted_data_background_corrected.csv` | Corrected proteins, measured backbone and existing UMAP coordinates. |
+| 02 → 03 | `InfinityFlow/Full_backbone/Exploratory_Ab_ID_table.csv` | Protein IDs, names and source-file mapping. |
+| 02 → 03 | `InfinityFlow/QC1_Cell_recovery/Predicted_metadata.rds` | Identity-aligned predicted-cell metadata. |
+| 02 → 03 | `InfinityFlow/QC2_Prediction_accuracy/Prediction_QC.rds` | Held-out feature QC used to select supported proteins. |
+| 02 → 03 | `InfinityFlow/QC3_Background_correction/Background_QC.rds` | Background/isotype diagnostics for marker interpretation. |
+| 02 → prediction QC | `InfinityFlow/Full_backbone_intermediary/rds/` | Measurements, transformed data, train/test sampling and raw/corrected predictions; retain alongside model outputs. |
+
+### Notebook packages and scope
+
+| Notebook | Packages in addition to the shared function dependencies |
+|---|---|
+| 01 | `tidyverse`, `ggridges`, `patchwork`. |
+| 02 | `infinityFlow`, its model/runtime dependencies, `tidyverse`, `flowCore`, `patchwork`. |
+| 03 | Seurat v5-compatible `Seurat` / `SeuratObject`, `limma`, `statmod`, `Matrix`, `ComplexHeatmap`, `circlize`, `RColorBrewer`, `dplyr`, `tidyr`, `ggplot2`, `patchwork`. |
+
+The notebooks provide orchestration around the single R function file. Notebook 02 fits one full-backbone model and runs post-fit QC1–QC4; the optional `qc_backbone_robustness()` function requires a separately fitted screened model and is not demonstrated there. Raw FCS, workbook inputs and external study result files are not bundled. If a large notebook preview is unavailable on GitHub, download it and open it in Jupyter.
+
 ## Function summary
 
-- `get_well_annotation(layout_file)` — returns a well annotation table with marker, clone, isotype matches, and layout reports.
-- `get_fcs_metadata(folder_dir)` — returns a file metadata table with well coordinates, study labels, paths, and excluded-file reports.
-- `get_fcs_data(FCS_metadata)` — returns a FileID-named list of raw flowFrames with read logs; failed reads retain NULL entries.
-- `get_fcs_qc(FCS_metadata, FCS_data)` — returns metadata with technical QC, channel medians, and failed-QC reports.
-- `annotate_fcs_metadata(FCS_metadata, Well_annotation)` — returns metadata joined to antibody annotations, with unmatched-file and missing-well reports.
-- `qc_cell_number(FCS_metadata, Well_annotation, expected_groups = ...)` — returns a list of cell-count tables, retention summaries, QC reports, plots, and settings.
-- `qc_missing_antibodies(Cell_QC)` — QC2: antibody and marker availability; see the [function guide](FUNCTIONS.md#qc-missing-antibodies) for inputs, reports and plots.
-- `qc_isotype_availability(Cell_QC, Well_annotation)` — QC3: matched-isotype availability and retention; see the [function guide](FUNCTIONS.md#qc-isotype-availability) for inputs, reports and plots.
-- `qc_fluorescence(Cell_QC, Isotype_QC, FCS_data)` — QC4: fluorescence background and isotype adjustment; see the [function guide](FUNCTIONS.md#qc-fluorescence) for inputs, reports and plots.
-- `qc_plate_layout(Cell_QC, Missing_QC, Isotype_QC, Fluorescence_QC)` — QC5: returns plate maps, spatial QC tables and preliminary eligibility.
-- `qc_antibody_selection(Cell_QC, Isotype_QC, Well_annotation)` — QC6: returns final selection, biological target names, original-to-final mappings, required controls, InfinityFlow annotations and a merge manifest.
-- `merge_fcs_for_infinityflow(...)` — writes selected per-well merged FCS files with global EventKey and returns cell-level provenance and export validation reports.
-- `get_backbone_specification(fcs_dir)` — retrieves channel names and marker descriptions; leaves `type` as `NA` for manual annotation.
-- `qc_cell_recovery(...)` — post-InfinityFlow QC1: validates cell identity, train/test separation, recovery and group composition.
-- `qc_prediction_accuracy(...)` — post-InfinityFlow QC2: scores original-well held-out predictions with correlation, predictive R2, errors, SD ratios and optional AUC.
-- `plot_prediction_targets(Prediction_accuracy_QC, targets)` — plots chosen biological targets with group-specific held-out accuracy statistics.
-- `qc_background_correction(...)` — post-InfinityFlow QC3: checks the correction formula, measured staining, residual isotype association and retained variance.
-- `plot_background_targets(...)` — plots selected antibodies before/after correction using matched sampled cells and full-data correlation labels.
-- `qc_group_difference(...)` — post-InfinityFlow QC4: compares measured and predicted tissue effects before/after isotype correction.
-- `plot_tissue_signature_candidates(Group_difference_QC, top_n = 15L)` — ranks preliminary supported candidates per enriched group.
-- `qc_backbone_robustness(...)` — post-InfinityFlow QC5: compares full/screened models on shared held-out cells and returns robustness classes and feature sets.
-- `limma_protein_pairwise(...)` — limma group contrasts with optional biological-sample aggregation and pairing.
-- `plot_DE_heatmap(...)` — direction-organized group-mean expression heatmaps.
-- `theme_cell(base_size = 14)` — returns the supplied ggplot2 theme for consistent figures.
+Use the tables in workflow order. Function links open the complete parameter tables and individual examples in [FUNCTIONS.md](FUNCTIONS.md). InfinityFlow fitting and Seurat-object construction are demonstrated in the notebooks.
+
+### 1. Input annotation and import
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 01 | [`get_well_annotation()`](FUNCTIONS.md#get-well-annotation) | Before FCS annotation | LEGENDScreen Excel layout | Well annotation, isotype matches and layout reports |
+| 02 | [`get_fcs_metadata()`](FUNCTIONS.md#get-fcs-metadata) | Before reading events | FCS export folder and study-label patterns | File metadata, well coordinates and discovery reports |
+| 03 | [`get_fcs_data()`](FUNCTIONS.md#get-fcs-data) | After file discovery | FCS metadata | FileID-named flowFrames and read logs |
+| 04 | [`get_fcs_qc()`](FUNCTIONS.md#get-fcs-qc) | After event import | FCS metadata and flowFrames | Technical QC, channel medians and failure reports |
+| 05 | [`annotate_fcs_metadata()`](FUNCTIONS.md#annotate-fcs-metadata) | Before input QC | FCS metadata and well annotation | Antibody-annotated metadata and unmatched-well reports |
+
+### 2. Input QC and antibody selection — notebook 01
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 06 | [`qc_cell_number()`](FUNCTIONS.md#qc-cell-number) | Input QC1: assess cell retention | Annotated metadata, layout and expected groups | Cell-count tables, retention summaries and plots |
+| 07 | [`qc_missing_antibodies()`](FUNCTIONS.md#qc-missing-antibodies) | Input QC2: check coverage | Cell-number QC | Antibody/marker availability reports and plots |
+| 08 | [`qc_isotype_availability()`](FUNCTIONS.md#qc-isotype-availability) | Input QC3: verify matched controls | Cell-number QC and layout | Isotype availability, control QC and retention reports |
+| 09 | [`qc_fluorescence()`](FUNCTIONS.md#qc-fluorescence) | Input QC4: inspect background | Cell-number QC, isotype QC and optional flowFrames | Fluorescence summaries, background associations and plots |
+| 10 | [`qc_plate_layout()`](FUNCTIONS.md#qc-plate-layout) | Input QC5: inspect spatial patterns | Cell-number, missing-antibody, isotype and fluorescence QC | Plate maps and preliminary eligibility |
+| 11 | [`qc_antibody_selection()`](FUNCTIONS.md#qc-antibody-selection) | Input QC6: finalize selected wells | Cell-number QC, isotype QC and layout; optional fluorescence QC | Selected metadata, target mapping, required controls and merge manifest |
+
+### 3. InfinityFlow input preparation — notebook 01
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 12 | [`merge_fcs_for_infinityflow()`](FUNCTIONS.md#merge-fcs-for-infinityflow) | After final antibody selection | Selected flowFrames, selected metadata and InfinityFlow annotation | Merged FCS files, EventKey provenance and export validation |
+| 13 | [`get_backbone_specification()`](FUNCTIONS.md#get-backbone-specification) | Before InfinityFlow fitting | Merged FCS directory | Channel/marker table; manually assign backbone, exploratory and discard roles |
+
+### 4. Prediction QC — after fitting in notebook 02
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 14 | [`qc_cell_recovery()`](FUNCTIONS.md#qc-cell-recovery) | Post-fit QC1: verify event identity | InfinityFlow intermediates, cell provenance and raw predictions | Recovery, train/test separation and group-composition reports |
+| 15 | [`qc_prediction_accuracy()`](FUNCTIONS.md#qc-prediction-accuracy) | Post-fit QC2: assess held-out predictions | Recovery QC, raw predictions, transformed measurements and annotation | Held-out correlations, predictive R2, errors, SD ratios and optional AUC |
+| 16 | [`plot_prediction_targets()`](FUNCTIONS.md#plot-prediction-targets) | After prediction accuracy QC | Prediction-accuracy QC and selected targets | Measured-versus-predicted target plots |
+| 17 | [`qc_background_correction()`](FUNCTIONS.md#qc-background-correction) | Post-fit QC3: inspect isotype correction | Recovery/accuracy QC, measurements, raw/corrected predictions and annotation | Correction validation, staining support, residual association and variance reports |
+| 18 | [`plot_background_targets()`](FUNCTIONS.md#plot-background-targets) | After background correction QC | Background/recovery QC, raw/corrected predictions and targets | Matched-cell plots before and after correction |
+| 19 | [`qc_group_difference()`](FUNCTIONS.md#qc-group-difference) | Post-fit QC4: compare tissue effects | Recovery/accuracy/background QC, measurements, predictions and annotation | Measured/predicted effect concordance and supported candidate tables |
+| 20 | [`plot_tissue_signature_candidates()`](FUNCTIONS.md#plot-tissue-signature-candidates) | After tissue-difference QC | Group-difference QC and top_n | Ranked preliminary tissue-associated protein plot |
+| 21 | [`qc_backbone_robustness()`](FUNCTIONS.md#qc-backbone-robustness) | Optional post-fit QC5: compare two models | Full and independently fitted screened runs, their QC and predictions | Shared-held-out robustness classes and supported feature sets |
+
+### 5. Differential protein expression — notebook 03
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 22 | [`limma_protein_pairwise()`](FUNCTIONS.md#limma-protein-pairwise) | After constructing the Seurat protein object | Seurat assay, groups and optional biological-sample/pairing metadata | Limma effect estimates, BH FDR, direction and analysis settings |
+| 23 | [`plot_DE_heatmap()`](FUNCTIONS.md#plot-de-heatmap) | After selecting DE proteins | DE results and matching Seurat cells | Direction-organized heatmap and scaled group-mean matrix |
+
+### 6. Shared plotting utilities
+
+| Order | Function | When to use | Main inputs | Returns / writes |
+|---|---|---|---|---|
+| 24 | [`theme_cell()`](FUNCTIONS.md#theme-cell) | When styling ggplot figures at any stage | Base font size | Reusable ggplot2 theme |
 
 ## Quick usage
 
@@ -206,6 +286,7 @@ Heatmap_result <- plot_DE_heatmap(DE, protein_object, "Tissue", c("SI", "Colon")
 - `FUNCTIONS.md`: function inventory and individual usage instructions.
 - `AGENTS.md`: conventions for maintaining this project.
 - `InfinityFlow_Inhouse_Pipeline.R`: all twenty-four documented functions and saved palettes, organized into sections.
+- `notebooks/`: three ordered R study notebooks, with saved example outputs.
 - `scripts/`: example workflow calling the functions.
 - `tests/`: synthetic integration and standalone-source checks.
 - Keep study-specific data and generated results outside the reusable source folders.
@@ -228,4 +309,4 @@ Heatmap_result <- plot_DE_heatmap(DE, protein_object, "Tissue", c("SI", "Colon")
   - Dependencies and file-writing side effects, where applicable.
 - Update this README and the function guide whenever functions change.
 - Save supplied palettes with stable names for reuse across studies.
-- Keep instructions short, logical, and organized with bullet points.
+- Present function descriptions and parameters as tables, grouped in workflow order; keep setup notes concise.

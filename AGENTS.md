@@ -25,5 +25,5 @@
 - Document dependencies, assumptions, side effects, and examples.
 - Update `README.md` to explain how to use new or changed functions.
 - Maintain `FUNCTIONS.md` as the root-level guide to all functions and individual usage examples.
-- Order the guide logically by workflow and prefer bullet points over long prose.
+- Order function descriptions and parameter tables logically by workflow, with stage sections and concise table entries. Use short bullets for setup notes when useful.
 - Document only implemented behavior; label templates and future organization clearly.
